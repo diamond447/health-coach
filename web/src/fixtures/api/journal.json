@@ -25,6 +25,8 @@
       "behavior": "alcohol",
       "name": "Alkohol",
       "difference_pp": 1,
+      "margin_pp": 6,
+      "clear": false,
       "with_count": 6,
       "without_count": 6
     },
@@ -32,6 +34,8 @@
       "behavior": "late_meal",
       "name": "Jídlo < 2 h před spaním",
       "difference_pp": -1,
+      "margin_pp": 6,
+      "clear": false,
       "with_count": 6,
       "without_count": 6
     }
@@ -119,6 +123,11 @@
     {
       "behavior": "sex",
       "name": "Sex",
+      "unit": null
+    },
+    {
+      "behavior": "none",
+      "name": "Nic z toho",
       "unit": null
     }
   ],

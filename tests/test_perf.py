@@ -42,6 +42,12 @@ async def test_three_year_history_stays_fast(owner: Engine) -> None:
     # One test, so the history is seeded once (~2 s).
     seed_history(owner, days=3 * 365, hr_days=7)
     with owner.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO goals (name, metric, target_value, created_at, source) VALUES "
+                "('long', 'weight_kg', 70, now() - interval '2 years', 'chat')"
+            )
+        )
         conn.execute(text("ANALYZE"))
 
     # The recursive weight trend took ~150 ms here, and ten times that for six years.

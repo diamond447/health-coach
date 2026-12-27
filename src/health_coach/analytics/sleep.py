@@ -17,7 +17,7 @@ class SleepAnalysisResult:
     avg_rem_min: float | None
     avg_awake_min: float | None
     bedtime_consistency_sd_min: float | None
-    sleep_debt_min: int
+    total_shortfall_min: int
     worst_nights: list[dict[str, Any]]
 
 
@@ -43,8 +43,9 @@ def sleep_midpoint_minutes(start_ts: dt.datetime, end_ts: dt.datetime, tz: ZoneI
 def calculate_sleep_analysis(
     sessions: Sequence[Mapping[str, Any]],
     tz: ZoneInfo,
+    base_need_min: int,
 ) -> SleepAnalysisResult:
-    """Compute sleep duration averages, stages, consistency, sleep debt, and worst nights."""
+    """Compute sleep duration averages, stages, consistency, shortfall, and worst nights."""
     if not sessions:
         return SleepAnalysisResult(
             avg_duration_min=None,
@@ -54,7 +55,7 @@ def calculate_sleep_analysis(
             avg_rem_min=None,
             avg_awake_min=None,
             bedtime_consistency_sd_min=None,
-            sleep_debt_min=0,
+            total_shortfall_min=0,
             worst_nights=[],
         )
 
@@ -99,18 +100,15 @@ def calculate_sleep_analysis(
 
     consistency = round(statistics.stdev(bedtime_minutes), 1) if len(bedtime_minutes) >= 2 else None
 
-    sleep_debt = sum(max(0, 480 - d) for d in durations)
+    shortfall = sum(max(0, base_need_min - d) for d in durations)
 
     # 3 worst nights by duration
-    sorted_nights = sorted(
-        sessions, key=lambda s: (s.get("duration_min") or 99999, -(s.get("sleep_score") or 0))
-    )
+    sorted_nights = sorted(sessions, key=lambda s: s.get("duration_min") or 99999)
     worst = [
         {
             "local_date": s.get("local_date"),
             "duration_min": s.get("duration_min"),
             "efficiency": s.get("efficiency"),
-            "sleep_score": s.get("sleep_score"),
         }
         for s in sorted_nights[:3]
     ]
@@ -123,6 +121,6 @@ def calculate_sleep_analysis(
         avg_rem_min=avg_rm,
         avg_awake_min=avg_aw,
         bedtime_consistency_sd_min=consistency,
-        sleep_debt_min=sleep_debt,
+        total_shortfall_min=shortfall,
         worst_nights=worst,
     )

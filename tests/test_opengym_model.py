@@ -129,6 +129,39 @@ def test_normalize_workouts_unilateral_set() -> None:
     assert s.done is True
     assert s.rir == Decimal("1.0")  # min(1, 2)
 
+    # Only the left side was done: its reps, not both.
+    state["workouts"][0]["entries"][0]["sets"][0]["sides"]["R"]["done"] = False  # type: ignore[index]
+    s = normalize_workouts(state)[0].sets[0]
+    assert (s.done, s.reps, s.weight_kg) == (True, Decimal("8.0"), Decimal("20.00"))
+
+
+def test_volume_like_opengym() -> None:
+    drops = [{"w": 15, "r": 6}, {"w": 10, "r": 5}]
+
+    def volume(row: dict[str, Any], target: dict[str, Any] | None = None) -> tuple[Any, ...]:
+        entry = {"id": "x", "target": target, "sets": [row]}
+        state = {"unit": "kg", "workouts": [{"id": "w", "d": "2026-10-20", "entries": [entry]}]}
+        s = normalize_workouts(state)[0].sets[0]
+        return float(s.logged_volume_kg or 0), float(s.volume_reps or 0), s.per_hand
+
+    assert volume({"w": 20, "r": 8, "done": True}) == (160, 8, False)
+    dropset = {"w": 20, "r": 8, "done": True, "type": "dropset", "drops": drops}
+    assert volume(dropset) == (300, 19, False)
+    # The bursts of a rest-pause set are in its reps already
+    burst = {"w": 20, "r": 15, "done": True, "type": "restpause", "clusters": [{"r": 5}]}
+    assert volume(burst) == (300, 15, False)
+
+    # Each side at its own weight, only the ticked ones, with its own drops
+    left, right = {"w": 14, "r": 10, "done": True}, {"w": 12.5, "r": 6, "done": True}
+    assert volume({"sides": {"L": left, "R": right}}) == (215, 16, False)
+    assert volume({"sides": {"L": left, "R": {**right, "done": False}}}) == (140, 10, False)
+    assert volume({"sides": {"L": dropset, "R": right}}) == (375, 25, False)
+
+    row = {"w": 20, "r": 8, "done": True}
+    assert volume(row, {"dbLoad": "each"}) == (160, 8, True)
+    assert volume(row, {"dbLoad": "each", "side": True}) == (160, 8, False)
+    assert volume(row, {"dbLoad": "total"}) == (160, 8, False)
+
 
 def test_compact_routines_and_builders() -> None:
     state: dict[str, Any] = {"routines": [], "unit": "kg"}

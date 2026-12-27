@@ -3,8 +3,9 @@ server); each test session creates and drops its own database."""
 
 import os
 import secrets
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
+import httpx
 import pytest
 from sqlalchemy import Engine, create_engine, make_url, text
 
@@ -97,3 +98,38 @@ def owner(migrated_db: str) -> Iterator[Engine]:
     yield engine
     with engine.begin() as conn:
         conn.execute(text(_RESET_SQL))
+
+
+Site = Callable[[httpx.Request], httpx.Response]
+
+
+@pytest.fixture(autouse=True)
+def internet(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> dict[str, Site]:
+    """The internet a test sees: empty until the test adds a host. A request to any other
+    host fails the test, so none depends on GitHub or Open Food Facts being up.
+    Tests marked `live` see the real one."""
+    sites: dict[str, Site] = {}
+    if request.node.get_closest_marker("live"):
+        return sites
+    real = httpx.HTTPTransport.handle_request
+    real_async = httpx.AsyncHTTPTransport.handle_async_request
+
+    def local(request: httpx.Request) -> bool:
+        host = request.url.host
+        if host not in sites and host not in {"localhost", "127.0.0.1"}:
+            pytest.fail(f"unexpected request to {request.url}")
+        return host not in sites
+
+    def handle(self: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        return real(self, request) if local(request) else sites[request.url.host](request)
+
+    async def handle_async(
+        self: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        if local(request):
+            return await real_async(self, request)
+        return sites[request.url.host](request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async)
+    return sites

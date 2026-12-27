@@ -12,17 +12,19 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 from sqlalchemy import Connection, Row, text
 
-from health_coach.analytics.compare import V_DAILY_NUMERIC_COLUMNS, compare_period_metrics
+from health_coach.analytics.compare import (
+    SCORE_COLUMNS,
+    UNFINISHED_TODAY,
+    V_DAILY_NUMERIC_COLUMNS,
+    compare_period_metrics,
+)
 from health_coach.analytics.nutrition import (
     calculate_logging_completeness,
     calculate_meal_distribution,
     calculate_nutrition_averages,
 )
-from health_coach.analytics.recovery import (
-    ReadinessResult,
-    calculate_acute_chronic,
-    evaluate_readiness,
-)
+from health_coach.analytics.recovery import recovery_notes
+from health_coach.analytics.scores import recovery_zone
 from health_coach.analytics.sleep import calculate_sleep_analysis
 from health_coach.analytics.tdee import estimate_from_db
 from health_coach.analytics.training import (
@@ -32,6 +34,7 @@ from health_coach.analytics.training import (
 )
 from health_coach.config import get_settings
 from health_coach.db.engine import Role, get_engine
+from health_coach.load_ratio import load_ratio
 from health_coach.mcp_server import quality
 from health_coach.mcp_server.common import (
     READ,
@@ -41,24 +44,22 @@ from health_coach.mcp_server.common import (
     tabular,
     today,
 )
+from health_coach.mcp_server.tools.journal import scoring_settings
 from health_coach.nutrients import format_micros_summary
-
-DateArg = Annotated[dt.date | None, Field(description="YYYY-MM-DD, local date")]
-
 
 # --- 1. estimate_tdee -----------------------------------------------------------------
 
 
 def estimate_tdee(
-    window_days: Annotated[
-        int, Field(ge=7, le=60, description="Window size in days (7..60); default 21")
-    ] = 21,
+    window_days: Annotated[int, Field(ge=7, le=60)] = 21,
 ) -> dict[str, Any]:
-    """Adaptive TDEE estimation based on daily caloric intake and exponential weight trend change.
+    """Energy expenditure from logged intake and the change of the weight trend, up to yesterday,
+    with past estimates.
 
-    The window ends yesterday (today is incomplete). Intake is averaged over days with
-    logged nutrition entries; weight trend change is latest trend_kg on/before window end
-    minus latest trend_kg on/before window start. Includes past estimates from tdee_estimates.
+    The real value is within `margin` of tdee: always say so. Days in `partial_days` were
+    probably not fully logged and are left out. After a large `intake_change` confidence is
+    "low" for about a month (the trend lags, water moves): then it is no reason to change
+    calories.
     """
     with get_engine(Role.ro).connect() as conn:
         res, start, end = estimate_from_db(conn, today(), window_days)
@@ -77,8 +78,11 @@ def estimate_tdee(
             "avg_intake": rnd(res.avg_intake, 10),
             "trend_change_kg": res.trend_change_kg,
             "tdee": rnd(res.tdee, 10),
+            "margin": rnd(res.margin, 10),
+            "intake_change": rnd(res.intake_change, 10),
             "confidence": res.confidence,
             "logged_days": res.logged_days,
+            "partial_days": res.partial_days,
             "weigh_ins": res.weigh_ins,
             "history": tabular(history_rows),
             "as_of": quality.as_of(conn),
@@ -90,12 +94,13 @@ def estimate_tdee(
 
 
 def get_nutrition_summary(
-    start: DateArg = None,
-    end: DateArg = None,
+    start: dt.date | None = None, end: dt.date | None = None
 ) -> dict[str, Any]:
-    """Nutritional summary over a date range: daily intake vs targets, averages,
-    protein per kg bodyweight, meal distribution (% kcal), top 10 foods, logging completeness,
-    and micronutrients with coverage for single-day summaries.
+    """Intake per day against targets, averages, protein per kg, share of each meal, top foods
+    and how complete the logging is; default last 7 days.
+
+    A single day also has micronutrients and `logged`: its entries with the IDs for
+    update_nutrition_entry, delete_entry and repeating in log_meal.
     """
     s, e = date_range(start, end)
     days_in_range = (e - s).days + 1
@@ -142,14 +147,19 @@ def get_nutrition_summary(
 
         micros_list = None
         micros_coverage = None
+        logged = None
         if s == e:
             day_entries = conn.execute(
                 text(
-                    "SELECT micros FROM nutrition_entries "
-                    "WHERE local_date = :d AND deleted_at IS NULL"
+                    "SELECT id, meal, description, grams, kcal, protein_g, micros "
+                    "FROM nutrition_entries "
+                    "WHERE local_date = :d AND deleted_at IS NULL ORDER BY ts, id"
                 ),
                 {"d": s},
             ).all()
+            logged = tabular(
+                day_entries, ["id", "meal", "description", "grams", "kcal", "protein_g"]
+            )
             entries_total = len(day_entries)
             entries_with = 0
             total_micros: dict[str, float] = {}
@@ -186,6 +196,7 @@ def get_nutrition_summary(
             "meal_distribution_pct": meal_distribution,
             "top_foods": tabular(top_food_rows),
             "completeness": completeness,
+            "logged": logged,
             "micros": micros_list,
             "micros_coverage": micros_coverage,
             "as_of": quality.as_of(conn),
@@ -193,18 +204,20 @@ def get_nutrition_summary(
         }
 
 
-# --- 3. get_recovery_status -----------------------------------------------------------
+# --- 3. Recovery, for get_scores and the snapshot -------------------------------------
 
 
 @dataclass(frozen=True)
 class RecoveryInputs:
-    """What readiness is computed from, shared by get_recovery_status and the snapshot."""
+    """The score of the day and what is behind it, for get_scores and the snapshot."""
 
     baseline: Row[Any] | None
     checkin: Row[Any] | None
     training: Sequence[Row[Any]]  # last 28 days of daily_range()
     acute_chronic: float | None
-    readiness: ReadinessResult
+    recovery: int | None
+    points: dict[str, int]  # what each signal added to the score or took from it
+    notes: list[str]
 
 
 def _num(row: Row[Any] | None, field: str, cast: type[float] | type[int] = float) -> Any:
@@ -215,9 +228,8 @@ def _num(row: Row[Any] | None, field: str, cast: type[float] | type[int] = float
 def load_recovery_inputs(conn: Connection, day: dt.date) -> RecoveryInputs:
     baseline = conn.execute(
         text(
-            "SELECT local_date, resting_hr, rhr_mean_30d, rhr_sd_30d, rhr_z, "
-            "       hrv_rmssd_ms, hrv_mean_30d, hrv_sd_30d, hrv_z, "
-            "       sleep_min, sleep_mean_30d, sleep_sd_30d, sleep_z "
+            "SELECT resting_hr, rhr_mean_30d, hrv_rmssd_ms, hrv_mean_30d, "
+            "       sleep_min, sleep_mean_30d "
             "FROM v_recovery_baseline WHERE local_date = :d"
         ),
         {"d": day},
@@ -229,7 +241,6 @@ def load_recovery_inputs(conn: Connection, day: dt.date) -> RecoveryInputs:
         {"d": day},
     ).first()
 
-    # Acute:chronic training load over 28 days; daily load = hard sets + exercise min / 10
     start_28d = day - dt.timedelta(days=27)
     training = conn.execute(
         text(
@@ -238,119 +249,100 @@ def load_recovery_inputs(conn: Connection, day: dt.date) -> RecoveryInputs:
         ),
         {"s": start_28d, "d": day},
     ).all()
-    acute_chronic = None
-    if training:
-        loads = {
-            r.local_date: float(r.hard_sets or 0) + float(r.exercise_min or 0) / 10.0
-            for r in training
-        }
-        acute_chronic = calculate_acute_chronic(
-            [loads.get(start_28d + dt.timedelta(days=i), 0.0) for i in range(28)]
-        )
-
-    readiness = evaluate_readiness(
+    acute_chronic = load_ratio(conn, day)
+    score = conn.execute(
+        text("SELECT recovery, recovery_components FROM daily_scores WHERE local_date = :d"),
+        {"d": day},
+    ).first()
+    components = {c["signal"]: c for c in (score.recovery_components if score else None) or []}
+    notes = recovery_notes(
         sleep_min=_num(baseline, "sleep_min"),
-        rhr_z=_num(baseline, "rhr_z"),
-        hrv_z=_num(baseline, "hrv_z"),
+        rhr_z=components.get("resting_hr", {}).get("z"),
+        hrv_z=components.get("hrv", {}).get("z"),
         soreness=_num(checkin, "soreness", int),
         energy=_num(checkin, "energy", int),
-        acute_chronic_ratio=acute_chronic,
     )
-    return RecoveryInputs(baseline, checkin, training, acute_chronic, readiness)
+    return RecoveryInputs(
+        baseline,
+        checkin,
+        training,
+        acute_chronic,
+        score.recovery if score else None,
+        {signal: c["points"] for signal, c in components.items()},
+        notes,
+    )
 
 
 def get_recovery_snapshot(conn: Connection, day: dt.date) -> dict[str, Any]:
-    """Compute compact recovery readiness for get_context_snapshot."""
+    """The recovery part of get_context_snapshot; the score itself is in scores_today."""
     inputs = load_recovery_inputs(conn, day)
-    baseline = inputs.baseline
     return {
-        "flag": inputs.readiness.flag,
-        "readiness": inputs.readiness.flag,
-        "reasons": inputs.readiness.reasons,
-        "rhr_z": rnd(baseline.rhr_z, 0.01) if baseline else None,
-        "hrv_z": rnd(baseline.hrv_z, 0.01) if baseline else None,
-        "sleep_z": rnd(baseline.sleep_z, 0.01) if baseline else None,
+        "zone": recovery_zone(inputs.recovery),
+        "notes": inputs.notes,
+        "points": inputs.points,
     }
 
 
-def get_recovery_status(date: DateArg = None) -> dict[str, Any]:
-    """Readiness status for today or a specific date (green/amber/red/unknown).
+def recovery_context(conn: Connection, day: dt.date) -> dict[str, Any]:
+    """What get_scores adds beside the score of a single day."""
+    inputs = load_recovery_inputs(conn, day)
+    baseline, checkin, training_rows = inputs.baseline, inputs.checkin, inputs.training
+    acute_chronic = inputs.acute_chronic
 
-    Compares last night's sleep against the rolling 30-day baseline, resting heart rate
-    and HRV z-scores, acute:chronic workload ratio (7d vs 28d daily load), and subjective
-    check-in soreness and energy.
-    """
-    day = date or today()
+    # 3-day and 7-day training loads
+    last_3_start = day - dt.timedelta(days=2)
+    last_7_start = day - dt.timedelta(days=6)
 
-    with get_engine(Role.ro).connect() as conn:
-        inputs = load_recovery_inputs(conn, day)
-        baseline, checkin, training_rows = inputs.baseline, inputs.checkin, inputs.training
-        acute_chronic, readiness = inputs.acute_chronic, inputs.readiness
+    rows_3d = [r for r in training_rows if r.local_date >= last_3_start]
+    rows_7d = [r for r in training_rows if r.local_date >= last_7_start]
 
-        # 3-day and 7-day training loads
-        last_3_start = day - dt.timedelta(days=2)
-        last_7_start = day - dt.timedelta(days=6)
+    load_3d = {
+        "hard_sets": sum(int(r.hard_sets or 0) for r in rows_3d),
+        "tonnage_kg": rnd(sum(float(r.tonnage_kg or 0) for r in rows_3d), 10),
+        "exercise_min": sum(int(r.exercise_min or 0) for r in rows_3d),
+    }
+    load_7d = {
+        "hard_sets": sum(int(r.hard_sets or 0) for r in rows_7d),
+        "tonnage_kg": rnd(sum(float(r.tonnage_kg or 0) for r in rows_7d), 10),
+        "exercise_min": sum(int(r.exercise_min or 0) for r in rows_7d),
+    }
 
-        rows_3d = [r for r in training_rows if r.local_date >= last_3_start]
-        rows_7d = [r for r in training_rows if r.local_date >= last_7_start]
-
-        load_3d = {
-            "hard_sets": sum(int(r.hard_sets or 0) for r in rows_3d),
-            "tonnage_kg": rnd(sum(float(r.tonnage_kg or 0) for r in rows_3d), 10),
-            "exercise_min": sum(int(r.exercise_min or 0) for r in rows_3d),
-        }
-        load_7d = {
-            "hard_sets": sum(int(r.hard_sets or 0) for r in rows_7d),
-            "tonnage_kg": rnd(sum(float(r.tonnage_kg or 0) for r in rows_7d), 10),
-            "exercise_min": sum(int(r.exercise_min or 0) for r in rows_7d),
-        }
-
-        return {
-            "date": day.isoformat(),
-            "readiness": readiness.flag,
-            "reasons": readiness.reasons,
-            "missing": readiness.missing,
-            "sleep": {
-                "duration_min": baseline.sleep_min if baseline else None,
-                "baseline_mean_min": rnd(baseline.sleep_mean_30d, 1) if baseline else None,
-                "baseline_sd_min": rnd(baseline.sleep_sd_30d, 1) if baseline else None,
-                "z_score": rnd(baseline.sleep_z, 0.01) if baseline else None,
-            },
-            "vitals": {
-                "resting_hr": rnd(baseline.resting_hr, 1) if baseline else None,
-                "rhr_mean_30d": rnd(baseline.rhr_mean_30d, 1) if baseline else None,
-                "rhr_z": rnd(baseline.rhr_z, 0.01) if baseline else None,
-                "hrv_rmssd_ms": rnd(baseline.hrv_rmssd_ms, 0.1) if baseline else None,
-                "hrv_mean_30d": rnd(baseline.hrv_mean_30d, 0.1) if baseline else None,
-                "hrv_z": rnd(baseline.hrv_z, 0.01) if baseline else None,
-            },
-            "training_load": {
-                "last_3_days": load_3d,
-                "last_7_days": load_7d,
-                "acute_chronic_ratio": acute_chronic,
-            },
-            "checkin": {
-                "energy": checkin.energy if checkin else None,
-                "soreness": checkin.soreness if checkin else None,
-                "stress": checkin.stress if checkin else None,
-                "motivation": checkin.motivation if checkin else None,
-                "notes": checkin.notes if checkin else None,
-            },
-            "as_of": quality.as_of(conn),
-            "warnings": quality.all_warnings(conn),
-        }
+    return {
+        "notes": inputs.notes,
+        "sleep": {
+            "duration_min": baseline.sleep_min if baseline else None,
+            "baseline_mean_min": rnd(baseline.sleep_mean_30d, 1) if baseline else None,
+        },
+        "vitals": {
+            "resting_hr": rnd(baseline.resting_hr, 1) if baseline else None,
+            "rhr_mean_30d": rnd(baseline.rhr_mean_30d, 1) if baseline else None,
+            "hrv_rmssd_ms": rnd(baseline.hrv_rmssd_ms, 0.1) if baseline else None,
+            "hrv_mean_30d": rnd(baseline.hrv_mean_30d, 0.1) if baseline else None,
+        },
+        "training_load": {
+            "last_3_days": load_3d,
+            "last_7_days": load_7d,
+            "acute_chronic_ratio": acute_chronic,
+        },
+        "checkin": {
+            "energy": checkin.energy if checkin else None,
+            "soreness": checkin.soreness if checkin else None,
+            "stress": checkin.stress if checkin else None,
+            "motivation": checkin.motivation if checkin else None,
+            "notes": checkin.notes if checkin else None,
+        },
+    }
 
 
 # --- 4. get_sleep_analysis ------------------------------------------------------------
 
 
-def get_sleep_analysis(
-    start: DateArg = None,
-    end: DateArg = None,
-) -> dict[str, Any]:
-    """Sleep analysis (default: last 14 days): night-by-night metrics, averages of duration,
-    efficiency and stages, bedtime consistency (SD of bedtime minutes relative to 18:00 local),
-    sleep debt (vs 8h), and the 3 worst nights.
+def get_sleep_analysis(start: dt.date | None = None, end: dt.date | None = None) -> dict[str, Any]:
+    """Nights with stages, averages, spread of bedtimes, shortfall and the 3 worst nights;
+    default last 14 days.
+
+    The shortfall is a sum against the base sleep need; the debt behind the scores is
+    sleep_debt_min in get_scores.
     """
     s, e = date_range(start, end, default_days=14)
 
@@ -358,7 +350,7 @@ def get_sleep_analysis(
         sessions = conn.execute(
             text(
                 "SELECT local_date, start_ts, end_ts, duration_min, efficiency, "
-                "       minutes_deep, minutes_light, minutes_rem, minutes_awake, sleep_score "
+                "       minutes_deep, minutes_light, minutes_rem, minutes_awake "
                 "FROM sleep_sessions WHERE is_main AND local_date BETWEEN :s AND :e "
                 "ORDER BY local_date"
             ),
@@ -366,7 +358,9 @@ def get_sleep_analysis(
         ).all()
 
         mapped_sessions = [dict(r._mapping) for r in sessions]
-        stats = calculate_sleep_analysis(mapped_sessions, get_settings().tz)
+        stats = calculate_sleep_analysis(
+            mapped_sessions, get_settings().tz, scoring_settings(conn)["sleep_need_base_min"]
+        )
 
         return {
             "start": s.isoformat(),
@@ -381,7 +375,7 @@ def get_sleep_analysis(
                 "minutes_awake": stats.avg_awake_min,
             },
             "bedtime_consistency_sd_min": stats.bedtime_consistency_sd_min,
-            "sleep_debt_min": stats.sleep_debt_min,
+            "total_shortfall_min": stats.total_shortfall_min,
             "worst_nights": stats.worst_nights,
             "as_of": quality.as_of(conn),
             "warnings": quality.all_warnings(conn),
@@ -391,15 +385,15 @@ def get_sleep_analysis(
 # --- 5. get_training_load -------------------------------------------------------------
 
 
-def get_training_load(
-    start: DateArg = None,
-    end: DateArg = None,
-) -> dict[str, Any]:
-    """Weekly training load (default: last 28 days): strength sessions, hard sets,
-    tonnage, hard sets per muscle group, other sports minutes by activity, and HR zone totals.
+def get_training_load(start: dt.date | None = None, end: dt.date | None = None) -> dict[str, Any]:
+    """Per week: strength sessions, hard sets (also per muscle), tonnage, minutes of other sports
+    and heart-rate zones; default last 28 days.
     """
     s, e = date_range(start, end, default_days=28)
-    s_monday = s - dt.timedelta(days=s.weekday())
+    # Whole weeks: one cut short would look like a light one, and the sets per muscle come
+    # by the week
+    s -= dt.timedelta(days=s.weekday())
+    e = max(e, min(e + dt.timedelta(days=6 - e.weekday()), today()))
 
     with get_engine(Role.ro).connect() as conn:
         strength_weeks = conn.execute(
@@ -409,10 +403,10 @@ def get_training_load(
                 "       count(DISTINCT s.id) AS sessions, "
                 "       count(ss.id) FILTER (WHERE NOT ss.is_warmup AND coalesce(ss.reps, 0) > 0 "
                 "                            AND (ss.rir IS NULL OR ss.rir <= 4)) AS hard_sets, "
-                "       round(sum(ss.reps * ss.weight_kg) "
+                "       round(sum(ss.volume_kg) "
                 "             FILTER (WHERE NOT ss.is_warmup)) AS tonnage_kg "
                 "FROM strength_sessions s "
-                "LEFT JOIN strength_sets ss ON ss.session_id = s.id "
+                "LEFT JOIN v_strength_set ss ON ss.session_id = s.id "
                 "WHERE s.local_date BETWEEN :s AND :e "
                 "GROUP BY 1, 2 ORDER BY week_start"
             ),
@@ -423,10 +417,10 @@ def get_training_load(
             text(
                 "SELECT iso_week, muscle, hard_sets "
                 "FROM v_strength_volume_weekly "
-                "WHERE week_start BETWEEN :s_monday AND :e "
+                "WHERE week_start BETWEEN :s AND :e "
                 "ORDER BY iso_week, hard_sets DESC"
             ),
-            {"s_monday": s_monday, "e": e},
+            {"s": s, "e": e},
         ).all()
         muscles_by_week: dict[str, dict[str, float]] = defaultdict(dict)
         for m in muscle_rows:
@@ -437,8 +431,8 @@ def get_training_load(
                 "SELECT to_char(local_date, 'IYYY-\"W\"IW') AS iso_week, "
                 "       date_trunc('week', local_date)::date AS week_start, "
                 "       activity_type, duration_min, hr_zone_minutes "
-                "FROM exercise_sessions "
-                "WHERE deleted_at IS NULL AND local_date BETWEEN :s AND :e "
+                "FROM v_exercise "
+                "WHERE local_date BETWEEN :s AND :e "
                 "ORDER BY local_date"
             ),
             {"s": s, "e": e},
@@ -491,7 +485,9 @@ def get_training_load(
 # --- Exercise resolver helper ---------------------------------------------------------
 
 
-def _resolve_exercise(conn: Connection, exercise: str) -> Any:
+def resolve_exercise(conn: Connection, exercise: str) -> Any:
+    """The exercise meant by an ID or a part of the name. The catalogue has thousands ("squat"
+    is one of 150), so the ones with logged sets come first."""
     cleaned = exercise.strip()
     row = conn.execute(
         text("SELECT id, name FROM exercises WHERE id = :id"),
@@ -500,23 +496,36 @@ def _resolve_exercise(conn: Connection, exercise: str) -> Any:
     if row:
         return row
 
+    trained = conn.execute(
+        text(
+            "SELECT id, name FROM exercises x WHERE name ILIKE '%' || :q || '%' "
+            "AND EXISTS (SELECT 1 FROM strength_sets WHERE exercise_id = x.id) "
+            "ORDER BY lower(name) <> lower(:q), length(name), name LIMIT 6"
+        ),
+        {"q": cleaned},
+    ).all()
+    if trained and (len(trained) == 1 or trained[0].name.lower() == cleaned.lower()):
+        return trained[0]
+
     # Exact name match
     exact = conn.execute(
         text("SELECT id, name FROM exercises WHERE lower(name) = lower(:q)"),
         {"q": cleaned},
     ).first()
-    if exact:
+    if exact and not trained:
         return exact
 
-    # ILIKE search
-    matches = conn.execute(
-        text(
-            "SELECT id, name FROM exercises "
-            "WHERE name ILIKE '%' || :q || '%' "
-            "ORDER BY length(name), name LIMIT 6"
-        ),
-        {"q": cleaned},
-    ).all()
+    matches = (
+        trained
+        or conn.execute(
+            text(
+                "SELECT id, name FROM exercises "
+                "WHERE name ILIKE '%' || :q || '%' "
+                "ORDER BY length(name), name LIMIT 6"
+            ),
+            {"q": cleaned},
+        ).all()
+    )
 
     if not matches:
         raise ToolError(f"no exercise found matching {exercise!r}")
@@ -533,25 +542,23 @@ def _resolve_exercise(conn: Connection, exercise: str) -> Any:
 
 
 def get_exercise_progress(
-    exercise: Annotated[str, Field(description="Exercise name fragment or openGym exercise id")],
-    start: DateArg = None,
-    end: DateArg = None,
+    exercise: Annotated[str, Field(description="Part of the name, or openGym exercise id")],
+    start: dt.date | None = None,
+    end: dt.date | None = None,
 ) -> dict[str, Any]:
-    """Progress over time for a strength exercise (default: last 180 days).
-
-    Returns per-session top set, e1RM, working volume, least-squares e1RM trend slope
-    (kg/week), and new personal records set in the range.
+    """One strength exercise per session: top set, e1RM, volume, e1RM trend in kg/week and new
+    records; default last 180 days.
     """
     s, e = date_range(start, end, default_days=180)
 
     with get_engine(Role.ro).connect() as conn:
-        ex = _resolve_exercise(conn, exercise)
+        ex = resolve_exercise(conn, exercise)
 
         sets_rows = conn.execute(
             text(
                 "SELECT s.id AS session_id, s.local_date, ss.set_no, ss.reps, "
-                "       ss.weight_kg, ss.rir, ss.is_warmup "
-                "FROM strength_sets ss JOIN strength_sessions s ON s.id = ss.session_id "
+                "       ss.weight_kg, ss.rir, ss.is_warmup, ss.volume_kg "
+                "FROM v_strength_set ss JOIN strength_sessions s ON s.id = ss.session_id "
                 "WHERE ss.exercise_id = :id AND s.local_date BETWEEN :s AND :e "
                 "ORDER BY s.local_date, s.id, ss.set_no"
             ),
@@ -592,11 +599,16 @@ def get_exercise_progress(
 
         slope = least_squares_slope(e1rm_points)
 
-        # Personal records in range
+        # Personal records in range. The view keeps the set with the best e1RM, which need
+        # not be the heaviest of its session, so the weight comes from the sets.
         prior_best = conn.execute(
             text(
-                "SELECT max(e1rm_kg) AS best_e1rm, max(weight_kg) AS best_wt "
-                "FROM v_exercise_e1rm WHERE exercise_id = :id AND local_date < :s"
+                "SELECT (SELECT max(e1rm_kg) FROM v_exercise_e1rm "
+                "        WHERE exercise_id = :id AND local_date < :s) AS best_e1rm, "
+                "       (SELECT max(ss.weight_kg) FROM strength_sets ss "
+                "        JOIN strength_sessions st ON st.id = ss.session_id "
+                "        WHERE ss.exercise_id = :id AND NOT ss.is_warmup "
+                "          AND st.local_date < :s) AS best_wt"
             ),
             {"id": ex.id, "s": s},
         ).first()
@@ -657,15 +669,13 @@ def get_exercise_progress(
 def get_personal_records(
     exercise: Annotated[
         str | None,
-        Field(description="Exercise name or id; omit to show the 20 most frequent exercises"),
+        Field(description="Default: the 20 most frequent exercises"),
     ] = None,
 ) -> dict[str, Any]:
-    """Personal records: all-time heaviest weight lifted, reps achieved at that weight,
-    best estimated 1RM, and the dates they occurred.
-    """
+    """All-time records with dates: heaviest weight with its reps, best estimated 1RM."""
     with get_engine(Role.ro).connect() as conn:
         if exercise is not None:
-            ex = _resolve_exercise(conn, exercise)
+            ex = resolve_exercise(conn, exercise)
             target_exercises = [(ex.id, ex.name)]
         else:
             rows = conn.execute(
@@ -727,17 +737,18 @@ def get_personal_records(
 def compare_periods(
     metrics: Annotated[
         list[str],
-        Field(description="Numeric columns of v_daily, e.g. ['kcal_in', 'steps', 'sleep_min']"),
+        Field(
+            description="Numeric columns of v_daily, e.g. ['kcal_in', 'steps', 'sleep_min'], or "
+            "recovery, strain, sleep_performance, sleep_debt_min"
+        ),
     ],
-    a_start: Annotated[dt.date, Field(description="Period A start (YYYY-MM-DD)")],
-    a_end: Annotated[dt.date, Field(description="Period A end (YYYY-MM-DD)")],
-    b_start: Annotated[dt.date, Field(description="Period B start (YYYY-MM-DD)")],
-    b_end: Annotated[dt.date, Field(description="Period B end (YYYY-MM-DD)")],
+    a_start: dt.date,
+    a_end: dt.date,
+    b_start: dt.date,
+    b_end: dt.date,
 ) -> dict[str, Any]:
-    """Compare averages of selected numeric v_daily metrics between two periods.
-
-    Period A vs Period B: returns means, absolute change (B - A), percentage change,
-    and days with data. Only whitelisted numeric columns of v_daily are permitted.
+    """Average of each metric in period A and B, the change from A to B and days with data.
+    What adds up during a day (steps, food, training) leaves today out.
     """
     if a_start > a_end:
         raise ToolError(f"Period A start {a_start} is after end {a_end}")
@@ -746,19 +757,26 @@ def compare_periods(
     if not metrics:
         raise ToolError("metrics list cannot be empty")
 
-    invalid = [m for m in metrics if m not in V_DAILY_NUMERIC_COLUMNS]
+    allowed = sorted(V_DAILY_NUMERIC_COLUMNS | SCORE_COLUMNS)
+    invalid = [m for m in metrics if m not in allowed]
     if invalid:
-        allowed = sorted(V_DAILY_NUMERIC_COLUMNS)
         raise ToolError(
             f"invalid metric(s) {invalid}; allowed numeric columns: {', '.join(allowed)}"
         )
 
     # Safe SQL building: column names only from the verified whitelist
-    select_clauses = [
-        f"round(avg({col})::numeric, 2) AS {col}_mean, count({col}) AS {col}_days"
-        for col in metrics
-    ]
-    query_sql = f"SELECT {', '.join(select_clauses)} FROM daily_range(:s, :e)"  # noqa: S608
+    select_clauses = []
+    for col in metrics:
+        days = " FILTER (WHERE local_date < CURRENT_DATE)" if col in UNFINISHED_TODAY else ""
+        source = f"{'s' if col in SCORE_COLUMNS else 'd'}.{col}"
+        select_clauses.append(
+            f"round((avg({source}){days})::numeric, 2) AS {col}_mean, "
+            f"count({source}){days} AS {col}_days"
+        )
+    query_sql = (
+        f"SELECT {', '.join(select_clauses)} FROM daily_range(:s, :e) d "  # noqa: S608
+        "LEFT JOIN daily_scores s USING (local_date)"
+    )
 
     with get_engine(Role.ro).connect() as conn:
         row_a = conn.execute(text(query_sql), {"s": a_start, "e": a_end}).first()
@@ -798,7 +816,6 @@ def compare_periods(
 def register(server: MCPServer) -> None:
     add_tool(server, estimate_tdee, READ)
     add_tool(server, get_nutrition_summary, READ)
-    add_tool(server, get_recovery_status, READ)
     add_tool(server, get_sleep_analysis, READ)
     add_tool(server, get_training_load, READ)
     add_tool(server, get_exercise_progress, READ)

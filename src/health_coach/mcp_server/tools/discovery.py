@@ -8,6 +8,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 from sqlalchemy import Connection, text
 
+from health_coach import goals
+from health_coach.analytics.tdee import WINDOW_DAYS, estimate_from_db
 from health_coach.config import get_settings
 from health_coach.db.engine import Role, get_engine
 from health_coach.mcp_server import quality
@@ -56,6 +58,15 @@ EXAMPLES: dict[str, list[str]] = {
     "v_daily": [
         "SELECT local_date, kcal_in, protein_g, weight_kg, sleep_min, resting_hr "
         "FROM v_daily WHERE local_date >= current_date - 13 ORDER BY local_date",
+        "SELECT * FROM daily_range(current_date - 6, current_date)",
+    ],
+    "targets": [
+        "SELECT effective_from, phase, kcal, protein_g, weekly_rate_min_kg, weekly_rate_max_kg, "
+        "reason FROM targets ORDER BY effective_from DESC, id DESC",
+    ],
+    "exercises": [
+        "SELECT id, name, primary_muscles, equipment FROM exercises "
+        "WHERE 'chest' = ANY(primary_muscles) AND 'barbell' = ANY(equipment) ORDER BY name",
     ],
     "v_weight_trend": [
         "SELECT local_date, trend_kg, weekly_rate_kg FROM v_weight_trend "
@@ -71,6 +82,11 @@ EXAMPLES: dict[str, list[str]] = {
         "FROM strength_sets ss JOIN strength_sessions s ON s.id = ss.session_id "
         "JOIN exercises x ON x.id = ss.exercise_id "
         "WHERE x.name ILIKE '%bench%' ORDER BY s.local_date DESC, ss.set_no LIMIT 50",
+    ],
+    "v_strength_set": [
+        "SELECT v.local_date, x.name, round(sum(v.volume_kg)) AS volume_kg "
+        "FROM v_strength_set v JOIN exercises x ON x.id = v.exercise_id "
+        "WHERE NOT v.is_warmup GROUP BY 1, 2 ORDER BY 1 DESC LIMIT 50",
     ],
     "v_exercise_e1rm": [
         "SELECT local_date, e1rm_kg FROM v_exercise_e1rm WHERE exercise ILIKE '%squat%' "
@@ -111,9 +127,8 @@ def get_schema(
 ) -> dict[str, Any]:
     """List readable tables and views, or show one in detail with example queries.
 
-    Start with the v_* views; they join and clean the raw tables. Timestamps are
-    timestamptz; local_date columns are calendar days in the user's time zone, which
-    is also the session TimeZone (so CURRENT_DATE is the user's today).
+    Start with the v_* views; they join and clean the raw tables. local_date and
+    CURRENT_DATE are days in the user's time zone.
     """
     with get_engine(Role.ro).connect() as conn:
         relations = {r.name: r for r in conn.execute(text(_RELATIONS_SQL)).all()}
@@ -192,8 +207,9 @@ def _heart_rate_coverage(conn: Connection, since: dt.date) -> dict[str, Any]:
 
 
 def get_data_coverage() -> dict[str, Any]:
-    """Per data type: first and last date, days with data in the last 30 days, plus
-    the sync status per source. Use it to judge how much to trust an analysis."""
+    """First and last date and days in the last 30 per data type, and the state of each sync:
+    how much to trust an analysis.
+    """
     since = today() - dt.timedelta(days=29)
     rows = []
     with get_engine(Role.ro).connect() as conn:
@@ -215,7 +231,7 @@ def get_data_coverage() -> dict[str, Any]:
         sync = conn.execute(
             text(
                 "SELECT source, data_type, last_success_at, last_error, error_count "
-                "FROM sync_state ORDER BY source, data_type"
+                "FROM sync_state WHERE data_type NOT LIKE '%backfill' ORDER BY source, data_type"
             )
         ).all()
         warnings = quality.sync_warnings(conn)
@@ -240,6 +256,8 @@ SNAPSHOT_DAILY_COLUMNS = [
     "exercise_types",
     "energy",
     "soreness",
+    "recovery",
+    "strain",
 ]
 
 
@@ -280,26 +298,29 @@ def weight_status(conn: Any, targets: dict[str, Any] | None) -> dict[str, Any] |
 
 
 def get_context_snapshot() -> dict[str, Any]:
-    """Start every conversation with this. Compact overview: current phase and targets,
-    last 7 days, weight trend, latest TDEE estimate, recovery, recent coach log, open
-    goals and data-quality warnings."""
+    """Start every conversation with this: phase and targets, the last 7 days, weight trend,
+    TDEE, recovery, profile, recent coach log, open goals and data-quality warnings.
+
+    Goals: pct is the way done from start (when the goal was set) to target_value, per_week
+    the pace of the last 4 weeks (8 for a lift), projected where it leads by the deadline,
+    on_pace whether that meets the target: yes, no, unclear (target within projected_range)
+    or reached. Nulls: no usable data, target or deadline.
+
+    recovery_today.points: how much each signal added to the recovery or took from it."""
     day = today()
     with get_engine(Role.ro).connect() as conn:
         targets = current_targets(conn, day)
         daily = conn.execute(
             text(
                 f"SELECT {', '.join(SNAPSHOT_DAILY_COLUMNS)} FROM daily_range(:s, :e) "  # noqa: S608
-                "ORDER BY local_date"
+                "LEFT JOIN daily_scores USING (local_date) ORDER BY local_date"
             ),
             {"s": day - dt.timedelta(days=6), "e": day},
         ).all()
-        tdee = conn.execute(
-            text(
-                "SELECT local_date, window_days, tdee, avg_intake, confidence FROM tdee_estimates "
-                "ORDER BY local_date DESC, window_days LIMIT 1"
-            )
-        ).first()
+        # Not the stored one of last night: that has no margin, without which 2,040 reads as fact.
+        tdee, _, _ = estimate_from_db(conn, day, WINDOW_DAYS)
         from health_coach.mcp_server.tools.analytics import get_recovery_snapshot
+        from health_coach.mcp_server.tools.journal import scoring_settings
 
         recovery = get_recovery_snapshot(conn, day)
         score_row = conn.execute(
@@ -343,22 +364,26 @@ def get_context_snapshot() -> dict[str, Any]:
                 "ORDER BY ts DESC LIMIT 5"
             )
         ).all()
-        goals = conn.execute(
-            text(
-                "SELECT id, name, metric, target_value, deadline FROM goals "
-                "WHERE status = 'open' ORDER BY deadline NULLS LAST"
-            )
-        ).all()
         snapshot = {
             "today": day.isoformat(),
+            "weekday": f"{day:%A}",
             "targets": targets,
             "weight": weight_status(conn, targets),
+            "profile": scoring_settings(conn),
             "last_7_days": tabular(daily, SNAPSHOT_DAILY_COLUMNS),
-            "tdee": {k: jsonable(v) for k, v in tdee._mapping.items()} if tdee else None,
+            "tdee": {
+                "window_days": WINDOW_DAYS,
+                "tdee": rnd(tdee.tdee, 10),
+                "margin": rnd(tdee.margin, 10),
+                "avg_intake": rnd(tdee.avg_intake, 10),
+                "confidence": tdee.confidence,
+            }
+            if tdee.tdee is not None
+            else None,
             "recovery_today": recovery,
             "scores_today": scores_today,
             "coach_log_recent": tabular(log),
-            "open_goals": tabular(goals),
+            "open_goals": tabular(goals.open_goals(conn, day), goals.COLUMNS),
             "as_of": quality.as_of(conn),
             "warnings": quality.all_warnings(conn),
             "note": DATA_NOTE,

@@ -12,20 +12,12 @@ from health_coach.notify.ntfy import send_notification as _send_notification
 
 
 def send_notification(
-    title: Annotated[str, Field(description="Notification title")],
-    body: Annotated[str, Field(description="Notification message body")],
-    priority: Annotated[
-        int, Field(ge=1, le=5, description="Priority from 1 (lowest) to 5 (urgent)")
-    ] = 3,
-    tags: Annotated[
-        list[str] | None, Field(description="Optional tags / emoji tags for ntfy")
-    ] = None,
+    title: str,
+    body: str,
+    priority: Annotated[int, Field(ge=1, le=5, description="5 is urgent")] = 3,
+    tags: Annotated[list[str] | None, Field(description="ntfy tags")] = None,
 ) -> dict[str, Any]:
-    """Send a push notification to the user's phone via ntfy.
-
-    Use for urgent alerts, milestone reminders, or summaries that need the user's attention.
-    Fails if notifications are not configured.
-    """
+    """Send a push notification to the user's phone."""
     try:
         return _send_notification(title=title, body=body, priority=priority, tags=tags)
     except NotifyError as exc:

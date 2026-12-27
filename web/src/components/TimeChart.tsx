@@ -113,11 +113,13 @@ export function TimeChart({
   const yOf = (val: number) =>
     mapValueToY(val, yDomainMin, yDomainMax, plotTop, plotBottom);
 
-  // Format tick labels
+  // Format tick labels; a step like 0.05 needs both decimals to tell the labels apart
+  const tickStep = ticks.length > 1 ? ticks[1] - ticks[0] : 1;
+  const tickDigits = Math.abs(tickStep * 10 - Math.round(tickStep * 10)) < 1e-6 ? 1 : 2;
   const formatTick = (val: number) => {
     if (tickFormat) return tickFormat(val);
     if (Math.abs(val) >= 1000) return formatNumber(val);
-    if (val % 1 !== 0) return formatDecimal(val, 1);
+    if (val % 1 !== 0) return formatDecimal(val, tickDigits);
     return val.toString();
   };
 
@@ -324,6 +326,11 @@ export function TimeChart({
     }
   }
 
+  // An axis made up around no value would look like zeros.
+  if (!points.some((p) => p.values.some((v) => v !== null && v !== undefined && !isNaN(v)))) {
+    return <div style={{ fontSize: "13px", color: "#9BA3AF" }}>Zatím žádná data</div>;
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "6px", width: "100%" }}>
       {/* Readout above chart */}
@@ -332,23 +339,10 @@ export function TimeChart({
           fontSize: "12px",
           color: "#C9CED6",
           minHeight: "18px",
-          display: "flex",
-          alignItems: "center",
-          minWidth: 0,
+          lineHeight: "18px",
         }}
       >
-        <span
-          style={{
-            display: "block",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-            minWidth: 0,
-            width: "100%",
-          }}
-        >
-          {readout}
-        </span>
+        {readout}
       </div>
 
       <svg

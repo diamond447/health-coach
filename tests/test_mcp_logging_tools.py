@@ -32,7 +32,8 @@ async def call_error(tool: str, args: dict[str, Any]) -> str:
     return " ".join(getattr(c, "text", "") for c in result.content)
 
 
-async def test_search_food_personal_and_off(owner: Engine) -> None:
+async def test_search_food_personal_and_off(owner: Engine, internet: dict[str, Any]) -> None:
+    internet["world.openfoodfacts.org"] = lambda request: httpx.Response(404)
     # Seed personal food
     with owner.begin() as conn:
         conn.execute(
@@ -44,7 +45,7 @@ async def test_search_food_personal_and_off(owner: Engine) -> None:
         )
 
     # 1. Search by name finds personal food
-    res = await call("search_food", {"query": "Greek Yogurt"})
+    res = await call("search_food", {"query": "Greek Yogurt", "limit": 1})
     assert len(res["rows"]) >= 1
     row = res["rows"][0]
     assert row[2] == "Greek Yogurt 0%"
@@ -251,6 +252,18 @@ async def test_log_meal_with_food_id_and_without(owner: Engine) -> None:
     assert "kcal, protein_g, carbs_g and fat_g are required" in msg
 
 
+async def test_repeated_call_is_pointed_out(owner: Engine) -> None:
+    lunch = {"description": "Soup", "kcal": 300, "protein_g": 10, "carbs_g": 40, "fat_g": 9}
+    meal = {"meal": "lunch", "items": [lunch, {**lunch, "description": "Bread", "kcal": 200}]}
+    first = await call("log_meal", meal)
+    assert "possible_duplicate_of" not in first
+    second = await call("log_meal", meal)
+    assert second["possible_duplicate_of"] == first["entry_ids"]
+    # One more helping of one item is no repeated call.
+    more = {"meal": "lunch", "items": [lunch, {**lunch, "description": "Cake"}]}
+    assert "possible_duplicate_of" not in await call("log_meal", more)
+
+
 async def test_log_meal_repeat_entry_ids(owner: Engine) -> None:
     # Log initial meal
     res1 = await call(
@@ -355,7 +368,7 @@ async def test_delete_nutrition_entry_soft_delete(owner: Engine) -> None:
     entry_id = meal["entry_ids"][0]
 
     # Delete
-    del_res = await call("delete_nutrition_entry", {"entry_id": entry_id})
+    del_res = await call("delete_entry", {"kind": "meal", "entry_id": entry_id})
     assert del_res["deleted"] is True
 
     # Check soft deleted in DB
@@ -366,7 +379,7 @@ async def test_delete_nutrition_entry_soft_delete(owner: Engine) -> None:
     assert row.deleted_at is not None
 
     # Deleting again raises not found
-    msg = await call_error("delete_nutrition_entry", {"entry_id": entry_id})
+    msg = await call_error("delete_entry", {"kind": "meal", "entry_id": entry_id})
     assert "not found" in msg
 
 
@@ -383,6 +396,34 @@ async def test_log_body_metric(owner: Engine) -> None:
     # Validation: empty call
     msg2 = await call_error("log_body_metric", {})
     assert "at least one of" in msg2
+
+
+async def test_mistyped_weight(owner: Engine) -> None:
+    yesterday = (dt.datetime.now(dt.UTC) - dt.timedelta(days=1)).isoformat()
+    await call("log_body_metric", {"weight_kg": 81.0, "ts": yesterday})
+    assert "Not saved" in await call_error("log_body_metric", {"weight_kg": 91.4})
+
+    # Confirmed, so stored; the correction does not count until the first one is deleted.
+    wrong = await call("log_body_metric", {"weight_kg": 91.4, "confirm": True})
+    right = await call("log_body_metric", {"weight_kg": 81.4, "confirm": True})
+    assert (right["weight_kg"], right["day_weight_kg"]) == (81.4, 91.4)
+    listed = await call("delete_entry", {"kind": "body_metric"})
+    assert [row[0] for row in listed["rows"]] == [wrong["id"], right["id"]]
+    result = await call("delete_entry", {"kind": "body_metric", "entry_id": wrong["id"]})
+    assert (result["day_weight_kg"], result["avg_7d_kg"]) == (81.4, 81.2)
+    assert "not found" in await call_error(
+        "delete_entry", {"kind": "body_metric", "entry_id": wrong["id"]}
+    )
+
+    with owner.begin() as conn:
+        synced = conn.execute(
+            text(
+                "INSERT INTO body_metrics (ts, local_date, weight_kg, source) "
+                "VALUES (now(), current_date, 80, 'google_health') RETURNING id"
+            )
+        ).scalar_one()
+    msg = await call_error("delete_entry", {"kind": "body_metric", "entry_id": synced})
+    assert "Google Health app" in msg
 
 
 async def test_log_checkin(owner: Engine) -> None:
@@ -417,6 +458,14 @@ async def test_log_checkin(owner: Engine) -> None:
     # Validation: rating out of bounds
     msg = await call_error("log_checkin", {"energy": 6})
     assert "between 1 and 5" in msg or "less than or equal to 5" in msg
+
+
+async def test_delete_exercise_session(owner: Engine) -> None:
+    start = dt.datetime.now(dt.UTC).isoformat()
+    session = {"activity_type": "bjj", "start_ts": start, "duration_min": 75}
+    entry = {"kind": "exercise", "entry_id": (await call("log_exercise_session", session))["id"]}
+    assert (await call("delete_entry", entry))["activity_type"] == "bjj"
+    assert (await call("query_sql", {"sql": "SELECT * FROM v_exercise"}))["rows"] == []
 
 
 async def test_log_exercise_session(owner: Engine) -> None:
@@ -477,3 +526,78 @@ def test_off_barcode_cannot_change_the_request_path() -> None:
         b"/api/v2/product/..%2F..%2F..%2Fcgi%2Fsearch.pl%3Fsearch_terms%3Dx%26json%3D1%23.json"
     )
     assert str(seen[1]) == "https://off.example.test/api/v2/product/7310865004703.json"
+
+
+async def test_entries_from_google_are_changed_in_google(owner: Engine) -> None:
+    with owner.begin() as conn:
+        entry_id = conn.execute(
+            text(
+                "INSERT INTO nutrition_entries (source, external_id, ts, local_date, meal,"
+                " description, kcal, protein_g, carbs_g, fat_g, confidence) VALUES"
+                " ('google_health', 'n1', now(), current_date, 'lunch', 'Soup', 300, 10, 30, 10,"
+                " 'exact') RETURNING id"
+            )
+        ).scalar_one()
+    for tool, args in (
+        ("update_nutrition_entry", {"entry_id": entry_id, "kcal": 200}),
+        ("delete_entry", {"kind": "meal", "entry_id": entry_id}),
+    ):
+        assert "Google Health app" in await call_error(tool, args)
+    # It can still be repeated, and the copy is an ordinary entry
+    copy = await call("log_meal", {"meal": "dinner", "repeat_entry_ids": [entry_id]})
+    assert (await call("delete_entry", {"kind": "meal", "entry_id": copy["entry_ids"][0]}))[
+        "deleted"
+    ]
+
+
+async def test_new_weight_rescales_an_entry_without_a_food(owner: Engine) -> None:
+    item = {"description": "Rice", "kcal": 260, "protein_g": 5, "carbs_g": 56, "fat_g": 1}
+    logged = await call("log_meal", {"meal": "lunch", "items": [{**item, "grams": 200}, item]})
+    weighed, unweighed = logged["entry_ids"]
+    updated = await call("update_nutrition_entry", {"entry_id": weighed, "grams": 150})
+    assert [updated[k] for k in ("grams", "kcal", "protein_g", "carbs_g")] == [150, 195, 3.8, 42]
+    # Nothing to scale from: only the weight is noted
+    updated = await call("update_nutrition_entry", {"entry_id": unweighed, "grams": 150})
+    assert [updated[k] for k in ("grams", "kcal")] == [150, 260]
+
+
+async def test_save_food_corrects_a_food(owner: Engine) -> None:
+    food = {"name": "Oats", "protein_100g": 13, "carbs_100g": 60, "fat_100g": 7}
+    food_id = (await call("save_food", {**food, "kcal_100g": 37}))["id"]
+    fixed = await call("save_food", {**food, "kcal_100g": 370, "food_id": food_id})
+    assert fixed == {"id": food_id}
+    with owner.connect() as conn:
+        assert conn.execute(text("SELECT kcal_100g, source FROM foods")).all() == [(370, "custom")]
+    error = await call_error("save_food", {**food, "kcal_100g": 370, "food_id": 999999})
+    assert "not found" in error
+
+
+@pytest.mark.parametrize(
+    ("tool", "field", "args"),
+    [
+        (
+            "log_meal",
+            "ts",
+            {
+                "meal": "lunch",
+                "items": [
+                    {"description": "x", "kcal": 1, "protein_g": 1, "carbs_g": 1, "fat_g": 1}
+                ],
+            },
+        ),
+        ("log_body_metric", "ts", {"weight_kg": 80}),
+        ("log_exercise_session", "start_ts", {"activity_type": "bjj", "duration_min": 60}),
+        ("log_checkin", "date", {"energy": 3}),
+        ("log_journal", "date", {"entries": [{"behavior": "alcohol"}]}),
+    ],
+)
+async def test_a_wrong_year_is_refused_or_pointed_out(
+    owner: Engine, tool: str, field: str, args: dict[str, Any]
+) -> None:
+    def on(days: int) -> str:
+        day = (today() + dt.timedelta(days=days)).isoformat()
+        return day if field == "date" else f"{day}T12:00:00"
+
+    assert "in the future" in await call_error(tool, {**args, field: on(365)})
+    assert "check that the year" in (await call(tool, {**args, field: on(-365)}))["warning"]
+    assert "warning" not in await call(tool, {**args, field: on(-1)})

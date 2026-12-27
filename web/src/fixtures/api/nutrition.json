@@ -4,7 +4,7 @@
   "target_kcal": 2400,
   "remaining_kcal": 1120,
   "phase": "cut",
-  "weekly_rate_target_kg": -0.5,
+  "weekly_rate_target_kg": [-0.6, -0.4],
   "macros": [
     {
       "name": "Bílkoviny",
@@ -73,10 +73,11 @@
   "last_logged_time": "08:00",
   "energy_balance": {
     "intake": 1280,
-    "tdee": 1000,
-    "balance": 280,
-    "mean_14_balance": 280,
-    "expected_weekly_change": 0.25,
+    "tdee": 1020,
+    "tdee_margin": 200,
+    "balance": 260,
+    "mean_14_balance": 260,
+    "expected_weekly_change": 0.24,
     "actual_weekly_change": 0.26
   },
   "week": [
@@ -221,9 +222,9 @@
       "group": "ostatní",
       "unit": "g",
       "amount": 4.0,
-      "reference": 50.0,
+      "reference": 90.0,
       "kind": "limit",
-      "pct": 8
+      "pct": 4
     },
     {
       "key": "saturated_fat",

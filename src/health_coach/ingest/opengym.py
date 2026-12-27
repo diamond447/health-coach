@@ -27,6 +27,7 @@ from health_coach.opengym.model import (
     NormalizedSession,
     normalize_workouts,
 )
+from health_coach.opengym.muscles import exercise_muscles
 
 log = logging.getLogger(__name__)
 
@@ -122,12 +123,7 @@ def upsert_catalogue_entries(conn: Connection, entries: list[dict[str, Any]]) ->
         ex_id = str(ex["id"])
         name = str(ex.get("n") or ex.get("name") or ex_id)
         cat = str(ex.get("cat") or ex.get("category") or "") or None
-        primary: list[str] = []
-        if ex.get("mg"):
-            primary.append(str(ex["mg"]))
-        elif ex.get("tg"):
-            primary.append(str(ex["tg"]))
-        secondary = [str(s) for s in (ex.get("sm") or ex.get("secondary_muscles") or [])]
+        primary, secondary = exercise_muscles(ex)
         equipment = [str(ex["eq"])] if ex.get("eq") else []
 
         rows.append(
@@ -164,7 +160,7 @@ def upsert_catalogue_entries(conn: Connection, entries: list[dict[str, Any]]) ->
 
 def sync_catalogue(
     engine: Engine,
-    version: str = "1.4.1",
+    version: str = "1.4.5",
     custom_ex: list[dict[str, Any]] | None = None,
     http_client: httpx.Client | None = None,
 ) -> int:
@@ -201,29 +197,37 @@ WHERE (strength_sessions.local_date, strength_sessions.start_ts, strength_sessio
 
 _UPSERT_SET = """
 INSERT INTO strength_sets (
-    session_id, external_id, exercise_id, set_no, reps, weight_kg, rir, rpe, is_warmup, source
+    session_id, external_id, exercise_id, set_no, reps, side_reps, weight_kg, rir, rpe,
+    is_warmup, logged_volume_kg, volume_reps, per_hand, source
 )
-VALUES (:sid, :ext, :ex_id, :set_no, :reps, :weight_kg, :rir, :rpe, :warmup, 'opengym')
+VALUES (:sid, :ext, :ex_id, :set_no, :reps, :side_reps, :weight_kg, :rir, :rpe, :warmup,
+        :volume_kg, :volume_reps, :per_hand, 'opengym')
 ON CONFLICT (external_id) DO UPDATE SET
     session_id = EXCLUDED.session_id,
     exercise_id = EXCLUDED.exercise_id,
     set_no = EXCLUDED.set_no,
     reps = EXCLUDED.reps,
+    side_reps = EXCLUDED.side_reps,
     weight_kg = EXCLUDED.weight_kg,
     rir = EXCLUDED.rir,
     rpe = EXCLUDED.rpe,
     is_warmup = EXCLUDED.is_warmup,
+    logged_volume_kg = EXCLUDED.logged_volume_kg,
+    volume_reps = EXCLUDED.volume_reps,
+    per_hand = EXCLUDED.per_hand,
     updated_at = now()
 WHERE (strength_sets.session_id, strength_sets.exercise_id, strength_sets.set_no,
-       strength_sets.reps, strength_sets.weight_kg, strength_sets.rir, strength_sets.rpe,
-       strength_sets.is_warmup)
+       strength_sets.reps, strength_sets.side_reps, strength_sets.weight_kg, strength_sets.rir,
+       strength_sets.rpe, strength_sets.is_warmup, strength_sets.logged_volume_kg,
+       strength_sets.volume_reps, strength_sets.per_hand)
     IS DISTINCT FROM (EXCLUDED.session_id, EXCLUDED.exercise_id, EXCLUDED.set_no,
-                      EXCLUDED.reps, EXCLUDED.weight_kg, EXCLUDED.rir, EXCLUDED.rpe,
-                      EXCLUDED.is_warmup)
+                      EXCLUDED.reps, EXCLUDED.side_reps, EXCLUDED.weight_kg, EXCLUDED.rir,
+                      EXCLUDED.rpe, EXCLUDED.is_warmup, EXCLUDED.logged_volume_kg,
+                      EXCLUDED.volume_reps, EXCLUDED.per_hand)
 """
 
 # Bump when the mapping below changes, so the next run rewrites the mirror.
-_WORKOUTS_FINGERPRINT_VERSION = 1
+_WORKOUTS_FINGERPRINT_VERSION = 4
 
 
 def _workouts_fingerprint(
@@ -291,7 +295,11 @@ def sync_workouts_changed(
         state_doc = doc.get("state") or {}
     aliases = aliases or {}
 
-    sessions = normalize_workouts(state_doc, tz=tz)
+    # A finished openGym workout keeps the sets nobody ticked; they were not lifted.
+    sessions = [
+        dataclasses.replace(s, sets=[st for st in s.sets if st.done])
+        for s in normalize_workouts(state_doc, tz=tz)
+    ]
     has_workouts = isinstance(state_doc.get("workouts"), list)
     fingerprint = _workouts_fingerprint(sessions, has_workouts, aliases)
 
@@ -388,10 +396,14 @@ def _write_workouts(
             "ex_id": canonical_id(st.exercise_id, aliases),
             "set_no": st.set_no,
             "reps": st.reps,
+            "side_reps": st.side_reps,
             "weight_kg": st.weight_kg,
             "rir": st.rir,
             "rpe": st.rpe,
             "warmup": st.is_warmup,
+            "volume_kg": st.logged_volume_kg,
+            "volume_reps": st.volume_reps,
+            "per_hand": st.per_hand,
         }
         for s in sessions
         for st in s.sets

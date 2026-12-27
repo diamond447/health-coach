@@ -1,4 +1,4 @@
-"""Group 3 (first part): daily overview, weekly summary, weight trend."""
+"""Group 3 (first part): weekly summary, scores and healthspan."""
 
 import datetime as dt
 import re
@@ -10,6 +10,7 @@ from pydantic import Field
 from sqlalchemy import Connection, text
 
 from health_coach.db.engine import Role, get_engine
+from health_coach.healthspan import quarter_change
 from health_coach.mcp_server import quality
 from health_coach.mcp_server.common import (
     READ,
@@ -20,89 +21,8 @@ from health_coach.mcp_server.common import (
     tabular,
     today,
 )
+from health_coach.mcp_server.tools.analytics import recovery_context
 from health_coach.mcp_server.tools.discovery import current_targets
-
-DateArg = Annotated[dt.date | None, Field(description="YYYY-MM-DD, local date")]
-
-DAILY_COLUMNS = [
-    "local_date",
-    "steps",
-    "active_zone_minutes",
-    "calories_out",
-    "resting_hr",
-    "hrv_rmssd_ms",
-    "sleep_min",
-    "sleep_efficiency",
-    "sleep_score",
-    "kcal_in",
-    "target_kcal",
-    "protein_g",
-    "carbs_g",
-    "fat_g",
-    "nutrition_entries",
-    "weight_kg",
-    "energy",
-    "soreness",
-    "stress",
-    "motivation",
-    "strength_sessions",
-    "hard_sets",
-    "tonnage_kg",
-    "exercise_min",
-    "exercise_types",
-]
-
-
-def get_daily_overview(start: DateArg = None, end: DateArg = None) -> dict[str, Any]:
-    """One row per day (default: last 7 days): activity, vitals, sleep, intake vs target,
-    weight, check-in and training. Empty cells mean no data for that day."""
-    s, e = date_range(start, end)
-    with get_engine(Role.ro).connect() as conn:
-        rows = conn.execute(
-            text(
-                f"SELECT {', '.join(DAILY_COLUMNS)} FROM daily_range(:s, :e) "  # noqa: S608
-                "ORDER BY local_date"
-            ),
-            {"s": s, "e": e},
-        ).all()
-        return {
-            **tabular(rows, DAILY_COLUMNS),
-            "as_of": quality.as_of(conn),
-            "warnings": quality.all_warnings(conn),
-        }
-
-
-def get_weight_trend(
-    days: Annotated[int, Field(ge=7, le=400, description="How many days back")] = 56,
-) -> dict[str, Any]:
-    """Daily weigh-ins with 7-day average, smoothed trend, weekly rate of change and how
-    the current rate compares with the target band of the current phase."""
-    since = today() - dt.timedelta(days=days - 1)
-    with get_engine(Role.ro).connect() as conn:
-        rows = conn.execute(
-            text(
-                "SELECT local_date, weight_kg, avg_7d_kg, trend_kg, weekly_rate_kg "
-                "FROM v_weight_trend WHERE local_date >= :since ORDER BY local_date"
-            ),
-            {"since": since},
-        ).all()
-        targets = current_targets(conn, today())
-        result: dict[str, Any] = tabular(rows)
-        latest = rows[-1] if rows else None
-        result["current"] = {
-            "trend_kg": rnd(latest.trend_kg, 0.1) if latest else None,
-            "weekly_rate_kg": jsonable(latest.weekly_rate_kg) if latest else None,
-            "target_band_kg": (
-                [targets.get("weekly_rate_min_kg"), targets.get("weekly_rate_max_kg")]
-                if targets
-                else None
-            ),
-            "phase": targets.get("phase") if targets else None,
-        }
-        result["as_of"] = quality.as_of(conn)
-        result["warnings"] = quality.logging_warnings(conn)
-    return result
-
 
 _ISO_WEEK = re.compile(r"^(\d{4})-W(\d{2})$")
 
@@ -122,9 +42,9 @@ def _week_bounds(iso_week: str | None) -> tuple[dt.date, dt.date, str]:
 
 _WEEK_AGG = """
 SELECT count(*) FILTER (WHERE kcal_in IS NOT NULL) AS days_logged,
-       round(avg(kcal_in)) AS kcal_avg,
-       round(avg(protein_g)) AS protein_avg_g,
-       round(avg(steps)) AS steps_avg,
+       round(avg(kcal_in) FILTER (WHERE local_date < CURRENT_DATE)) AS kcal_avg,
+       round(avg(protein_g) FILTER (WHERE local_date < CURRENT_DATE)) AS protein_avg_g,
+       round(avg(steps) FILTER (WHERE local_date < CURRENT_DATE)) AS steps_avg,
        round(avg(sleep_min)) AS sleep_avg_min,
        round(avg(resting_hr)) AS resting_hr_avg,
        round(avg(hrv_rmssd_ms), 1) AS hrv_avg_ms,
@@ -165,12 +85,12 @@ def _week_stats(conn: Connection, start: dt.date, end: dt.date) -> dict[str, Any
 
 def get_weekly_summary(
     iso_week: Annotated[
-        str | None, Field(description="ISO week like 2026-W41; default last full week")
+        str | None, Field(description="Like 2026-W41; default last full week")
     ] = None,
 ) -> dict[str, Any]:
-    """Averages and totals of one ISO week vs targets and vs the previous week: intake,
-    protein, weight trend change, sleep, resting HR, HRV, steps, hard sets per muscle,
-    other sports minutes, adherence and new e1RM records."""
+    """One ISO week against its targets and the week before: intake, weight change, sleep,
+    resting HR, HRV, steps, hard sets per muscle, other sports, new e1RM records.
+    """
     start, end, label = _week_bounds(iso_week)
     prev_start, prev_end = start - dt.timedelta(days=7), start - dt.timedelta(days=1)
     with get_engine(Role.ro).connect() as conn:
@@ -191,8 +111,8 @@ def get_weekly_summary(
         sports = conn.execute(
             text(
                 "SELECT activity_type, count(*) AS sessions, sum(duration_min) AS minutes "
-                "FROM exercise_sessions WHERE deleted_at IS NULL "
-                "AND local_date BETWEEN :s AND :e GROUP BY 1 ORDER BY 3 DESC"
+                "FROM v_exercise "
+                "WHERE local_date BETWEEN :s AND :e GROUP BY 1 ORDER BY 3 DESC"
             ),
             {"s": start, "e": end},
         ).all()
@@ -254,8 +174,8 @@ SCORE_DETAIL_COLUMNS = ["recovery_components", "activities"]
 
 
 def get_scores(
-    start: DateArg = None,
-    end: DateArg = None,
+    start: dt.date | None = None,
+    end: dt.date | None = None,
     detail: Annotated[
         bool | None,
         Field(
@@ -264,14 +184,12 @@ def get_scores(
         ),
     ] = None,
 ) -> dict[str, Any]:
-    """Daily WHOOP-style recovery score (0-100), day strain (0-21, cardio strain 0-21 and
-    muscular load 0-100%) and sleep need/performance.
+    """Recovery (0-100; green from 67, yellow from 34, red below), strain (0-21), muscular load
+    (0-100) and sleep need, debt and performance (minutes), one row per day; default last 7 days.
 
-    Default: last 7 days, one row per day: recovery score, zone ('green' >= 67,
-    'yellow' 34-66, 'red' <= 33), z-score, flags, strain, cardio strain, muscular score,
-    target range, cardio/muscular loads, zone minutes and sleep need/actual/debt (minutes),
-    performance, efficiency and consistency. With detail, also the recovery component
-    breakdown and the day's activities.
+    A single day (start = end) also has `context`: what stands out beside the score (the
+    check-in is not part of it), 30-day baselines, check-in and recent training load.
+    `acute_chronic_ratio` describes the load, it does not predict injuries.
     """
     s, e = date_range(start, end)
     if detail is None:
@@ -315,27 +233,27 @@ def get_scores(
             "start": s.isoformat(),
             "end": e.isoformat(),
             **tabular(days, columns),
+            **({"context": recovery_context(conn, s)} if s == e else {}),
             "as_of": quality.as_of(conn),
             "warnings": quality.all_warnings(conn),
         }
 
 
 def get_healthspan(
-    weeks: Annotated[
-        int, Field(ge=1, le=52, description="How many trailing weeks of history to return")
-    ] = 12,
+    weeks: Annotated[int, Field(ge=1, le=52, description="Weeks of history")] = 12,
 ) -> dict[str, Any]:
-    """Estimated biological age (healthspan) and pace of aging.
+    """Estimated biological age by week with the factors of the latest one. An estimate from
+    published studies: never present it as a medical measurement.
 
-    This is an estimate based on published epidemiological studies, not a medical measurement;
-    never present it as a clinical diagnosis or medical evaluation.
-
-    Returns the latest computed weekly estimate, factor breakdown, and history up to `weeks` weeks.
+    `change` compares the latest week with the one 13 weeks earlier; with `clear` false it
+    cannot be told from noise. A new habit shows at about half its size, because each week
+    averages 26 weeks: do not say that it had no effect. The years of a factor with
+    `counted_in` are part of that other factor.
     """
     with get_engine(Role.ro).connect() as conn:
         rows = conn.execute(
             text(
-                "SELECT week_start, delta_years, pace, factors, "
+                "SELECT week_start, delta_years, factors, "
                 "       factors_with_data, age, algo_version "
                 "FROM healthspan_weekly WHERE factors_with_data > 0 "
                 "ORDER BY week_start DESC LIMIT :w"
@@ -356,7 +274,6 @@ def get_healthspan(
                 {
                     "week_start": r.week_start.isoformat(),
                     "delta_years": jsonable(r.delta_years),
-                    "pace": jsonable(r.pace),
                     "age": r.age,
                     "biological_age": bio_age,
                     "factors": r.factors,
@@ -369,7 +286,10 @@ def get_healthspan(
 
         return {
             "latest": latest,
-            "history": formatted_rows,
+            "change": quarter_change(conn, rows[0].week_start) if rows else None,
+            "history": [
+                {k: v for k, v in week.items() if k != "factors"} for week in formatted_rows
+            ],
             "disclaimer": (
                 "Estimated biological age is based on published epidemiological studies, "
                 "not a medical measurement."
@@ -380,8 +300,6 @@ def get_healthspan(
 
 
 def register(server: MCPServer) -> None:
-    add_tool(server, get_daily_overview, READ)
     add_tool(server, get_weekly_summary, READ)
-    add_tool(server, get_weight_trend, READ)
     add_tool(server, get_scores, READ)
     add_tool(server, get_healthspan, READ)

@@ -52,21 +52,23 @@ durations (`7 h 12 min`), and standard WHOOP-style color coding:
   Healthspan), period navigation with "‹" and "›" window shift buttons (disabled when ending today)
   and date range readout ("1. 10. – 30. 10."), 7/30/90-day time range selector, daily recovery bars,
   HRV & RHR trend chart (with x-axis), sleep duration bars, two scrubbable charts for Kardio strain and
-  Svalová zátěž with acute-to-chronic workload ratio (ACWR), raw and 7-day smoothed weight trend (with x-axis),
+  Svalová zátěž with acute-to-chronic workload ratio (7 and 28 days of cardio + muscular load up to yesterday, the same
+  number the coach gets from `get_scores` for a single day), raw and 7-day smoothed weight trend (with x-axis),
   and calorie intake vs target. All charts are powered by scrubbable `TimeChart` components with y-axes.
-- **Healthspan (`/healthspan`)**: Estimated biological age and pace of aging (see
-  [healthspan.md](healthspan.md)). Displays biological age delta (e.g. `−2,6 roku`), pace of
-  aging (`0,8×`), signal coverage count ("8 z 9 signálů s daty"), and a 6-month breakdown of
+- **Healthspan (`/healthspan`)**: Estimated biological age and its change over a quarter (see
+  [healthspan.md](healthspan.md)). Displays biological age delta (e.g. `−2,6 roku`), the
+  change over a quarter (`bez jasné změny`), signal coverage count ("8 z 9 signálů s daty"), and a 6-month breakdown of
   what rejuvenates or ages you across 9 physiological and lifestyle factors.
 - **Kalendář (`/kalendar`)**: Interactive month calendar with metric toggle (Recovery,
-  Spánek, Strain), color-coded daily tiles, month statistics (average recovery, green/yellow/red
+  Spánek, Strain), color-coded daily tiles that open their day, month statistics (average recovery, green/yellow/red
   counts, average sleep, ending sleep debt, total workouts).
 - **Deník (`/denik`)**: Habit impact analysis over the last 60 days. Shows one evening's
   habits, yesterday's by default, with "‹" and "›" to switch between today and 14 days back
   (tappable to log or remove when write access is enabled), and two-sided recovery impact
   bars showing the difference in next-day recovery with and without each habit.
 - **Týdenní přehled (`/prehled`)**: Weekly or monthly review card comparing metrics to the
-  previous period (including total strain, cardio and muscular averages), daily recovery bars, best
+  previous period (including total strain, cardio and muscular averages), goals open at the end of
+  the period with their progress and where the current pace leads by the deadline, daily recovery bars, best
   and worst days, volume of hard sets per muscle group, and the weekly coaching review text from the
   coach log. Includes "‹" and "›" period navigation buttons moving by one week or one month (disabled
   for current period) with date range displayed in the header.
@@ -84,6 +86,7 @@ All daily time-series and intraday charts use a shared SVG component (`TimeChart
 - **Mobile scrolling**: SVGs configure `touch-action: pan-y` so vertical page scrolling works
   smoothly while horizontal swipes scrub the timeline.
 - **Gaps & baselines**: Null gaps break the line segments cleanly without manufacturing fake values.
+  A chart without any value says "Zatím žádná data" instead of drawing an axis.
   Personal baseline bands are rendered as shaded polygons behind the series lines.
 - **Axes**: Y axis renders 3–4 nicely rounded tick marks via `niceTicks(min, max, count)` with
   faint horizontal grid lines. X axis renders 3–5 date labels ("d. M.") under the chart where enabled.
@@ -120,7 +123,7 @@ All daily time-series and intraday charts use a shared SVG component (`TimeChart
 - `PUT /api/journal/entries`: upsert a journal entry for `date` (body: `{"date": "YYYY-MM-DD", "behavior": "alcohol", "amount": 2 | null, "note": "..." | null}`). Returns the refreshed `/api/journal` payload for that evening.
 - `DELETE /api/journal/entries?date=YYYY-MM-DD&behavior=alcohol`: soft-delete an entry.
 - `GET /api/report?period=week|month&end=YYYY-MM-DD`: weekly/monthly comparative review and coaching note.
-- `GET /api/healthspan?weeks=26`: biological age and pace of aging factor breakdown.
+- `GET /api/healthspan?weeks=26`: biological age, its change over a quarter and the factor breakdown.
 
 ## Security and Forward-Auth
 
@@ -180,6 +183,8 @@ paths:
 - `/manifest.webmanifest`
 - `/icons/*` (e.g. `/icons/apple-touch-icon.png`, `/icons/icon-192.png`, etc.)
 - `/healthz` (liveness / readiness check)
+- `/healthz/worker` (503 when the worker has run no job for 90 minutes; watch it from outside,
+  a dead worker cannot send its own alert)
 
 ### Authentik Proxy Configuration Example
 
@@ -200,7 +205,7 @@ http:
   routers:
     # Public bypass router for PWA manifest and icons
     healthstats-public:
-      rule: "Host(`stats.example.com`) && (Path(`/manifest.webmanifest`) || PathPrefix(`/icons/`) || Path(`/healthz`))"
+      rule: "Host(`stats.example.com`) && (Path(`/manifest.webmanifest`) || PathPrefix(`/icons/`) || PathPrefix(`/healthz`))"
       service: "healthstats-svc"
       entryPoints: ["websecure"]
 

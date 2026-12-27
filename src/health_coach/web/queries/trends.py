@@ -7,9 +7,10 @@ from typing import Any
 
 from sqlalchemy import Connection, text
 
-from health_coach.analytics.recovery import calculate_acute_chronic
 from health_coach.analytics.scores import calculate_strain_from_load
+from health_coach.load_ratio import load_ratio
 from health_coach.mcp_server import quality
+from health_coach.mcp_server.common import today
 from health_coach.mcp_server.tools.discovery import current_targets
 from health_coach.web.queries._common import _parse_date
 
@@ -75,22 +76,8 @@ def query_trends(conn: Connection, date_str: str | None = None, days: int = 30) 
     )
     nt_map = {r["local_date"]: r for r in nt_rows}
 
-    # 5. Acute:chronic workload calculation
-    # Query 28 days of daily load or strain
-    acwr_28_start = target_date - dt.timedelta(days=27)
-    past_28_strains = (
-        conn.execute(
-            text(
-                "SELECT strain FROM daily_scores "
-                "WHERE local_date BETWEEN :s AND :e ORDER BY local_date"
-            ),
-            {"s": acwr_28_start, "e": target_date},
-        )
-        .scalars()
-        .all()
-    )
-    strain_loads = [float(s) for s in past_28_strains if s is not None]
-    acwr = calculate_acute_chronic(strain_loads)
+    # 5. Acute:chronic workload
+    acwr = load_ratio(conn, target_date)
 
     # Compile daily points
     rec_points: list[dict[str, Any]] = []
@@ -105,7 +92,7 @@ def query_trends(conn: Connection, date_str: str | None = None, days: int = 30) 
 
     curr_d = start_date
     targets = current_targets(conn, target_date)
-    target_kcal_val = targets.get("kcal") if targets else 2400
+    target_kcal_val = targets.get("kcal") if targets else None
 
     while curr_d <= target_date:
         sc = sc_map.get(curr_d)
@@ -161,10 +148,16 @@ def query_trends(conn: Connection, date_str: str | None = None, days: int = 30) 
     valid_perfs = [p["perf"] for p in sleep_points if p["perf"] is not None]
     avg_perf = round(sum(valid_perfs) / len(valid_perfs)) if valid_perfs else None
 
-    valid_strains = [p["val"] for p in strain_points if p["val"] is not None]
+    # Today's strain and meals are still adding up: the charts show them, averages do not
+    today_iso = today().isoformat()
+    valid_strains = [
+        p["val"] for p in strain_points if p["val"] is not None and p["date"] < today_iso
+    ]
     avg_strain = round(sum(valid_strains) / len(valid_strains), 1) if valid_strains else None
 
-    valid_cardio = [p["val"] for p in cardio_points if p["val"] is not None]
+    valid_cardio = [
+        p["val"] for p in cardio_points if p["val"] is not None and p["date"] < today_iso
+    ]
     avg_cardio = round(sum(valid_cardio) / len(valid_cardio), 1) if valid_cardio else None
 
     valid_muscular = [p["val"] for p in muscular_points if p["val"] is not None]
@@ -172,15 +165,14 @@ def query_trends(conn: Connection, date_str: str | None = None, days: int = 30) 
 
     valid_weights = [p["avg"] for p in weight_points if p["avg"] is not None]
     last_weight = valid_weights[-1] if valid_weights else None
-    weight_rate = None
-    if len(valid_weights) >= 7:
-        weight_rate = round(valid_weights[-1] - valid_weights[-7], 2)
-    elif len(valid_weights) >= 2:
-        weight_rate = round(valid_weights[-1] - valid_weights[0], 2)
+    # The view measures it over days; seven weigh-ins may span far more than a week.
+    rate = wt_rows[-1]["weekly_rate_kg"] if wt_rows else None
+    weight_rate = float(rate) if rate is not None else None
 
-    valid_kcals = [p["val"] for p in kcal_points if p["val"] is not None]
+    past_days = [p for p in kcal_points if p["date"] < today_iso]
+    valid_kcals = [p["val"] for p in past_days if p["val"] is not None]
     avg_kcal = round(sum(valid_kcals) / len(valid_kcals)) if valid_kcals else None
-    valid_proteins = [p["protein"] for p in kcal_points if p["protein"] is not None]
+    valid_proteins = [p["protein"] for p in past_days if p["protein"] is not None]
     avg_protein = round(sum(valid_proteins) / len(valid_proteins)) if valid_proteins else None
 
     return {
@@ -224,7 +216,7 @@ def query_trends(conn: Connection, date_str: str | None = None, days: int = 30) 
             "target": target_kcal_val,
             "series": kcal_points,
         },
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }
 
 

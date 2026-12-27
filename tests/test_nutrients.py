@@ -53,7 +53,7 @@ def test_nutrients_reference_values_and_kinds() -> None:
     assert NUTRIENTS_BY_KEY["sodium"].unit == "mg"
     assert NUTRIENTS_BY_KEY["sodium"].kind == "limit"
 
-    assert NUTRIENTS_BY_KEY["sugar"].reference == 50.0
+    assert NUTRIENTS_BY_KEY["sugar"].reference == 90.0
     assert NUTRIENTS_BY_KEY["sugar"].unit == "g"
     assert NUTRIENTS_BY_KEY["sugar"].kind == "limit"
 
@@ -131,7 +131,7 @@ def test_format_micros_summary() -> None:
     micros_g = {
         "sodium": 0.5,  # 500 mg, limit 2000 mg -> 25 %
         "vitamin_c": 0.08,  # 80 mg, target 80 mg -> 100 %
-        "sugar": 25.0,  # 25 g, limit 50 g -> 50 %
+        "sugar": 45.0,  # 45 g, limit 90 g -> 50 %
         "cholesterol": 0.05,  # 50 mg, no ref -> pct None
         "potassium": 0.0,  # zero should be skipped
     }
@@ -155,9 +155,9 @@ def test_format_micros_summary() -> None:
     assert vit_c["pct"] == 100
 
     sug = summary[2]
-    assert sug["amount"] == 25.0
+    assert sug["amount"] == 45.0
     assert sug["unit"] == "g"
-    assert sug["reference"] == 50.0
+    assert sug["reference"] == 90.0
     assert sug["kind"] == "limit"
     assert sug["pct"] == 50
 

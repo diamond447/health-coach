@@ -1,6 +1,7 @@
 """Live integration test against a real openGym container.
 
-Opt-in: set HC_TEST_OPENGYM_URL (e.g. http://127.0.0.1:3399).
+CI runs it against the API image of the release in .github/workflows/ci.yml. Locally: set
+HC_TEST_OPENGYM_URL (e.g. http://127.0.0.1:3399).
 """
 
 import os
@@ -30,6 +31,7 @@ from health_coach.opengym.model import (
 )
 
 pytestmark = [
+    pytest.mark.live,
     pytest.mark.skipif(
         not os.environ.get("HC_TEST_OPENGYM_URL"),
         reason="HC_TEST_OPENGYM_URL not set",
@@ -55,6 +57,7 @@ def test_opengym_live_flow(owner: Engine, monkeypatch: pytest.MonkeyPatch) -> No
         # 2. Mint a pairing code (cookie session from registration)
         pair_res = http_client.post(
             "/api/pair/create",
+            json={"current": password},
             headers={"sec-fetch-site": "same-origin", "Origin": base_url},
         )
         assert pair_res.status_code == 200, pair_res.text
@@ -198,7 +201,13 @@ def test_fit_live_flow(tmp_path: Any) -> None:
     from health_coach.fit.server import create_fit_server
     from health_coach.fit.settings import FitSettings
     from health_coach.fit.store import FitStore
-    from health_coach.fit.tools import current_subject_var
+    from health_coach.fit.tools import current_subject_var, mock_transport_var
+    from health_coach.opengym import catalogue
+
+    # The real server and catalogue, not what other tests left behind.
+    mock_transport_var.set(None)
+    catalogue._CATALOGUE_CACHE.clear()
+    catalogue._ALIAS_CACHE.clear()
 
     base_url = os.environ["HC_TEST_OPENGYM_URL"].rstrip("/")
     username = f"fit_user_{uuid.uuid4().hex[:8]}"
@@ -215,6 +224,7 @@ def test_fit_live_flow(tmp_path: Any) -> None:
         # 2. Mint pairing code
         pair_res = http_client.post(
             "/api/pair/create",
+            json={"current": password},
             headers={"sec-fetch-site": "same-origin", "Origin": base_url},
         )
         assert pair_res.status_code == 200, pair_res.text
@@ -244,7 +254,11 @@ def test_fit_live_flow(tmp_path: Any) -> None:
             assert not acc.is_error
             assert acc.structured_content["openGym_username"] == username
 
-            # 5. Plan session
+            # 5. Plan session with a real exercise of the catalogue
+            found = await client.call_tool("search_exercises", {"query": "barbell bench press"})
+            assert not found.is_error
+            exercise_id = found.structured_content["exercises"][0]["id"]
+            assert exercise_id == "0025"
             day = today()
             plan_res = await client.call_tool(
                 "plan_session",
@@ -253,7 +267,7 @@ def test_fit_live_flow(tmp_path: Any) -> None:
                     "name": "Live Fit Workout",
                     "exercises": [
                         {
-                            "exercise_id": "bench-press",
+                            "exercise_id": exercise_id,
                             "sets": [
                                 {"reps": 8, "weight_kg": 82.5, "rir": 2},
                                 {"reps": 8, "weight_kg": 85.0, "rir": 1},
@@ -273,6 +287,17 @@ def test_fit_live_flow(tmp_path: Any) -> None:
             today_entry = next((e for e in sched if e["date"] == day.isoformat()), None)
             assert today_entry is not None
             assert today_entry["routine_name"] == "Live Fit Workout"
+
+            # An exercise openGym does not know is refused instead of planned.
+            made_up = await client.call_tool(
+                "plan_session",
+                {
+                    "date": day.isoformat(),
+                    "name": "Made up",
+                    "exercises": [{"exercise_id": "bench-press", "sets": 3, "reps": 8}],
+                },
+            )
+            assert made_up.is_error
 
             # 7. Unlink
             unl = await client.call_tool("unlink_opengym", {})

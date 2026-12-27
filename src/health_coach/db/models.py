@@ -371,6 +371,19 @@ class StrengthSet(Timestamps, Base):
     rpe: Mapped[Decimal | None] = mapped_column(Numeric(3, 1))
     is_warmup: Mapped[bool] = mapped_column(server_default=text("false"))
     source: Mapped[str] = mapped_column(Text, server_default="opengym")
+    side_reps: Mapped[Decimal | None] = mapped_column(
+        Numeric(5, 1), comment="Per-side set: reps of the heaviest side; reps is both together"
+    )
+    # The parts of the volume; v_strength_set puts them together and adds body weight.
+    logged_volume_kg: Mapped[Decimal | None] = mapped_column(
+        Numeric(9, 2), comment="Reps x logged weight, summed over the sides and drops"
+    )
+    volume_reps: Mapped[Decimal | None] = mapped_column(
+        Numeric(6, 1), comment="Reps of all sides and drops"
+    )
+    per_hand: Mapped[bool] = mapped_column(
+        server_default=text("false"), comment="The weight is of one of two dumbbells"
+    )
 
 
 # --- Coaching state -------------------------------------------------------------------

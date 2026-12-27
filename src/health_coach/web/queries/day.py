@@ -16,6 +16,7 @@ from health_coach.web.queries._common import (
     _activity_strains,
     _get_daily_score_row,
     _parse_date,
+    activity_name,
 )
 
 
@@ -102,13 +103,14 @@ def query_day(conn: Connection, date_str: str | None = None) -> dict[str, Any]:
                 "  coalesce(s.routine_name, s.day_name, 'Posilování') AS name, "
                 "  s.start_ts, s.end_ts, "
                 "  count(ss.id) FILTER ("
-                "    WHERE NOT ss.is_warmup AND coalesce(ss.reps, 0) > 0"
+                "    WHERE NOT ss.is_warmup AND coalesce(ss.reps, 0) > 0 "
+                "    AND (ss.rir IS NULL OR ss.rir <= 4)"
                 "  ) AS hard_sets, "
-                "  round(sum(ss.weight_kg * ss.reps) FILTER ("
-                "    WHERE NOT ss.is_warmup AND ss.weight_kg > 0 AND ss.reps > 0"
+                "  round(sum(ss.volume_kg) FILTER ("
+                "    WHERE NOT ss.is_warmup"
                 "  ), 1) AS volume_kg "
                 "FROM strength_sessions s "
-                "LEFT JOIN strength_sets ss ON ss.session_id = s.id "
+                "LEFT JOIN v_strength_set ss ON ss.session_id = s.id "
                 "WHERE s.local_date = :d "
                 "GROUP BY s.id, s.routine_name, s.day_name, s.start_ts, s.end_ts"
             ),
@@ -136,7 +138,7 @@ def query_day(conn: Connection, date_str: str | None = None) -> dict[str, Any]:
             text(
                 "SELECT id, activity_type, start_ts, end_ts, duration_min, "
                 "       calories, distance_km, avg_hr "
-                "FROM exercise_sessions WHERE local_date = :d AND deleted_at IS NULL"
+                "FROM v_exercise WHERE local_date = :d"
             ),
             {"d": target_date},
         )
@@ -148,7 +150,7 @@ def query_day(conn: Connection, date_str: str | None = None) -> dict[str, Any]:
         activities.append(
             {
                 "type": ex["activity_type"] or "cardio",
-                "name": (ex["activity_type"] or "Aktivita").capitalize(),
+                "name": activity_name(ex["activity_type"]).capitalize(),
                 "start_ts": jsonable(ex["start_ts"]),
                 "end_ts": jsonable(ex["end_ts"]),
                 "duration_min": ex["duration_min"],
@@ -210,7 +212,7 @@ def query_day(conn: Connection, date_str: str | None = None) -> dict[str, Any]:
             "calories_out": activity_row["calories_out"] if activity_row else None,
         },
         "activities": activities,
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }
 
 

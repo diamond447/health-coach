@@ -1,13 +1,14 @@
 """Group 4 (logging): food library, meals, body metrics, check-ins, manual sessions."""
 
 import datetime as dt
+import enum
 import json
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
 from health_coach.config import get_settings
 from health_coach.db.engine import Role, get_engine
@@ -20,11 +21,15 @@ from health_coach.mcp_server.common import (
     UPSERT,
     WRITE,
     add_tool,
+    check_day,
     jsonable,
     rnd,
     tabular,
     today,
 )
+
+# A larger step from the recent average is taken for a typing mistake.
+MAX_WEIGHT_CHANGE = 0.05
 
 FOOD_COLUMNS = [
     "id",
@@ -45,31 +50,20 @@ FOOD_COLUMNS = [
 class MealItem(BaseModel):
     food_id: int | None = None
     description: str | None = None
-    grams: Annotated[float | None, Field(ge=0, description="Weight in grams")] = None
-    kcal: Annotated[float | None, Field(ge=0, description="Energy in kcal")] = None
-    protein_g: Annotated[float | None, Field(ge=0, description="Protein in grams")] = None
-    carbs_g: Annotated[float | None, Field(ge=0, description="Carbohydrates in grams")] = None
-    fat_g: Annotated[float | None, Field(ge=0, description="Fat in grams")] = None
-    fiber_g: Annotated[float | None, Field(ge=0, description="Fiber in grams")] = None
+    grams: Annotated[float | None, Field(ge=0)] = None
+    kcal: Annotated[float | None, Field(ge=0)] = None
+    protein_g: Annotated[float | None, Field(ge=0)] = None
+    carbs_g: Annotated[float | None, Field(ge=0)] = None
+    fat_g: Annotated[float | None, Field(ge=0)] = None
+    fiber_g: Annotated[float | None, Field(ge=0)] = None
 
 
 def search_food(
-    query: Annotated[
-        str | None,
-        Field(description="Food name or query to search in personal library and Open Food Facts"),
-    ] = None,
-    barcode: Annotated[
-        str | None, Field(description="Barcode (EAN/UPC) to look up in library and Open Food Facts")
-    ] = None,
-    limit: Annotated[
-        int, Field(ge=1, le=50, description="Maximum number of results to return")
-    ] = 10,
+    query: str | None = None,
+    barcode: Annotated[str | None, Field(description="EAN/UPC")] = None,
+    limit: Annotated[int, Field(ge=1, le=50)] = 10,
 ) -> dict[str, Any]:
-    """Search for foods in the personal library first, then Open Food Facts.
-
-    Returns nutritional values per 100 g. If Open Food Facts is unavailable, returns
-    personal matches with a warning.
-    """
+    """Find foods in the personal library, then in Open Food Facts. Values are per 100 g."""
     if not query and not barcode:
         raise ToolError("either query or barcode must be provided")
 
@@ -116,34 +110,27 @@ def search_food(
 
 
 def save_food(
-    name: Annotated[str, Field(description="Name of the food")],
-    kcal_100g: Annotated[float, Field(ge=0, le=950, description="Calories per 100 g (0-950)")],
-    protein_100g: Annotated[float, Field(ge=0, le=100, description="Protein in grams per 100 g")],
-    carbs_100g: Annotated[
-        float, Field(ge=0, le=100, description="Carbohydrates in grams per 100 g")
-    ],
-    fat_100g: Annotated[float, Field(ge=0, le=100, description="Fat in grams per 100 g")],
-    fiber_100g: Annotated[
-        float | None, Field(ge=0, le=100, description="Fiber in grams per 100 g")
-    ] = None,
-    brand: Annotated[str | None, Field(description="Brand or producer")] = None,
-    barcode: Annotated[str | None, Field(description="Barcode (EAN/UPC)")] = None,
-    default_serving_g: Annotated[
-        float | None, Field(gt=0, description="Standard serving size in grams")
-    ] = None,
-    source: Annotated[
-        Literal["custom", "openfoodfacts"],
-        Field(description="Source of the food item: custom or openfoodfacts"),
-    ] = "custom",
-    external_id: Annotated[
-        str | None, Field(description="External ID (e.g. Open Food Facts code)")
-    ] = None,
+    name: str,
+    kcal_100g: Annotated[float, Field(ge=0, le=950)],
+    protein_100g: Annotated[float, Field(ge=0, le=100)],
+    carbs_100g: Annotated[float, Field(ge=0, le=100)],
+    fat_100g: Annotated[float, Field(ge=0, le=100)],
+    fiber_100g: Annotated[float | None, Field(ge=0, le=100)] = None,
+    brand: str | None = None,
+    barcode: Annotated[str | None, Field(description="EAN/UPC")] = None,
+    default_serving_g: Annotated[float | None, Field(gt=0)] = None,
+    source: Literal["custom", "openfoodfacts"] = "custom",
+    external_id: Annotated[str | None, Field(description="Open Food Facts code")] = None,
     micros_100g: Annotated[
         dict[str, float] | None,
-        Field(description="Micros per 100 g in grams (e.g. {'sodium': 0.5, 'vitamin_c': 0.08})"),
+        Field(description="Grams per 100 g, e.g. {'sodium': 0.5, 'vitamin_c': 0.08}"),
+    ] = None,
+    food_id: Annotated[
+        int | None,
+        Field(description="Correct this food instead; replaces all its values"),
     ] = None,
 ) -> dict[str, Any]:
-    """Save a food item to the personal food library."""
+    """Add a food to the personal library or correct one. Meals logged earlier keep their values."""
     if not name.strip():
         raise ToolError("food name cannot be empty")
     if kcal_100g < 0 or kcal_100g > 950:
@@ -158,16 +145,25 @@ def save_food(
     if fiber_100g is not None and fiber_100g < 0:
         raise ToolError("fiber cannot be negative")
 
+    # A correction keeps where the food came from, so a sync still recognises it.
+    sql = (
+        "UPDATE foods SET name = :name, brand = :brand, barcode = :barcode, "
+        "kcal_100g = :kcal_100g, protein_100g = :protein_100g, carbs_100g = :carbs_100g, "
+        "fat_100g = :fat_100g, fiber_100g = :fiber_100g, "
+        "default_serving_g = :default_serving_g, micros_100g = CAST(:micros_100g AS jsonb) "
+        "WHERE id = :food_id AND deleted_at IS NULL RETURNING id"
+        if food_id is not None
+        else "INSERT INTO foods (name, brand, barcode, kcal_100g, protein_100g, carbs_100g, "
+        "fat_100g, fiber_100g, default_serving_g, source, external_id, micros_100g) "
+        "VALUES (:name, :brand, :barcode, :kcal_100g, :protein_100g, :carbs_100g, "
+        ":fat_100g, :fiber_100g, :default_serving_g, :source, :external_id, "
+        "CAST(:micros_100g AS jsonb)) RETURNING id"
+    )
     with get_engine(Role.rw).begin() as conn:
         row = conn.execute(
-            text(
-                "INSERT INTO foods (name, brand, barcode, kcal_100g, protein_100g, carbs_100g, "
-                "fat_100g, fiber_100g, default_serving_g, source, external_id, micros_100g) "
-                "VALUES (:name, :brand, :barcode, :kcal_100g, :protein_100g, :carbs_100g, "
-                ":fat_100g, :fiber_100g, :default_serving_g, :source, :external_id, "
-                "CAST(:micros_100g AS jsonb)) RETURNING id"
-            ),
+            text(sql),
             {
+                "food_id": food_id,
                 "name": name.strip(),
                 "brand": brand.strip() if brand else None,
                 "barcode": barcode.strip() if barcode else None,
@@ -181,7 +177,9 @@ def save_food(
                 "external_id": external_id,
                 "micros_100g": json.dumps(micros_100g) if micros_100g else None,
             },
-        ).one()
+        ).first()
+    if row is None:
+        raise ToolError(f"food id {food_id} not found")
     return {"id": row.id}
 
 
@@ -198,24 +196,19 @@ def _resolve_ts_and_date(ts: dt.datetime | None) -> tuple[dt.datetime, dt.date]:
 
 
 def log_meal(
-    meal: Annotated[
-        Meal, Field(description="Meal type: breakfast, lunch, dinner, snack, or other")
-    ],
-    items: Annotated[list[MealItem] | None, Field(description="Items eaten in this meal")] = None,
+    meal: Meal,
+    items: list[MealItem] | None = None,
     repeat_entry_ids: Annotated[
         list[int] | None,
-        Field(description="Earlier nutrition entry IDs to repeat into this meal"),
+        Field(description="Earlier entries to repeat into this meal"),
     ] = None,
-    ts: Annotated[
-        dt.datetime | None, Field(description="Timestamp of the meal (defaults to now)")
-    ] = None,
-    confidence: Annotated[
-        Confidence, Field(description="Confidence: exact, estimated, or photo")
-    ] = Confidence.estimated,
+    ts: Annotated[dt.datetime | None, Field(description="Default now")] = None,
+    confidence: Confidence = Confidence.estimated,
 ) -> dict[str, Any]:
-    """Log a meal consisting of food items or repeated entries.
+    """Log a meal from items or by repeating entries; returns entry IDs and the day's totals.
 
-    Returns the inserted entry IDs and the day's running nutrition totals vs targets.
+    `possible_duplicate_of` lists the same items stored a moment ago: after a repeated call
+    delete the new ones, unless the user ate the same twice.
     """
     if not items and not repeat_entry_ids:
         raise ToolError("either items or repeat_entry_ids must be provided")
@@ -223,6 +216,7 @@ def log_meal(
     meal_val = meal.value if hasattr(meal, "value") else str(meal)
     conf_val = confidence.value if hasattr(confidence, "value") else str(confidence)
     utc_ts, local_date = _resolve_ts_and_date(ts)
+    note = check_day(local_date)
 
     inserted_ids: list[int] = []
 
@@ -377,50 +371,72 @@ def log_meal(
                 ).one()
                 inserted_ids.append(row.id)
 
+        earlier = conn.execute(
+            text(
+                "SELECT new.id AS new_id, old.id AS old_id "
+                "FROM nutrition_entries new JOIN nutrition_entries old "
+                "  ON old.local_date = new.local_date AND old.meal = new.meal "
+                "  AND old.description = new.description AND old.kcal = new.kcal "
+                "  AND old.grams IS NOT DISTINCT FROM new.grams "
+                "WHERE new.id = ANY(:ids) AND old.id <> ALL(:ids) AND old.source = 'chat' "
+                "  AND old.deleted_at IS NULL "
+                "  AND old.created_at > now() - interval '10 minutes'"
+            ),
+            {"ids": inserted_ids},
+        ).all()
+        repeated = {new for new, _old in earlier} == set(inserted_ids)
+
         daily_row = conn.execute(
             text("SELECT * FROM v_nutrition_daily WHERE local_date = :ld"), {"ld": local_date}
         ).first()
 
     return {
         "entry_ids": inserted_ids,
+        **({"possible_duplicate_of": sorted({old for _new, old in earlier})} if repeated else {}),
         "daily_totals": {k: jsonable(v) for k, v in daily_row._mapping.items()}
         if daily_row
         else None,
+        **note,
     }
 
 
+def _refuse_synced(source: str, kind: str, entry_id: int) -> None:
+    """The next sync would put the entry back as the other side has it."""
+    app = {"google_health": "the Google Health app", "opengym": "openGym"}.get(source)
+    if app:
+        raise ToolError(f"{kind} entry {entry_id} is synced: change or delete it in {app}")
+
+
 def update_nutrition_entry(
-    entry_id: Annotated[int, Field(description="ID of the nutrition entry to update")],
+    entry_id: int,
     grams: Annotated[
         float | None,
-        Field(ge=0, description="New serving weight in grams; rescales linked food macros"),
+        Field(ge=0, description="Rescales the macros"),
     ] = None,
-    kcal: Annotated[float | None, Field(ge=0, description="New kcal amount")] = None,
-    protein_g: Annotated[float | None, Field(ge=0, description="New protein in grams")] = None,
-    carbs_g: Annotated[float | None, Field(ge=0, description="New carbohydrates in grams")] = None,
-    fat_g: Annotated[float | None, Field(ge=0, description="New fat in grams")] = None,
-    fiber_g: Annotated[float | None, Field(ge=0, description="New fiber in grams")] = None,
-    meal: Annotated[Meal | None, Field(description="New meal type")] = None,
-    description: Annotated[str | None, Field(description="New description")] = None,
-    ts: Annotated[dt.datetime | None, Field(description="New timestamp")] = None,
+    kcal: Annotated[float | None, Field(ge=0)] = None,
+    protein_g: Annotated[float | None, Field(ge=0)] = None,
+    carbs_g: Annotated[float | None, Field(ge=0)] = None,
+    fat_g: Annotated[float | None, Field(ge=0)] = None,
+    fiber_g: Annotated[float | None, Field(ge=0)] = None,
+    meal: Meal | None = None,
+    description: str | None = None,
+    ts: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Update a logged nutrition entry.
-
-    Changing grams on an entry linked to a food rescales its macros automatically.
-    """
+    """Change a meal entry logged in the chat (not one synced from Google Health)."""
     with get_engine(Role.rw).begin() as conn:
         existing = conn.execute(
             text(
                 "SELECT id, ts, local_date, meal, food_id, description, grams, kcal, "
-                "protein_g, carbs_g, fat_g, fiber_g, micros FROM nutrition_entries "
+                "protein_g, carbs_g, fat_g, fiber_g, micros, source FROM nutrition_entries "
                 "WHERE id = :id AND deleted_at IS NULL"
             ),
             {"id": entry_id},
         ).first()
         if existing is None:
             raise ToolError(f"nutrition entry {entry_id} not found")
+        _refuse_synced(existing.source, "meal", entry_id)
 
-        # Rescale if food-linked and grams changed
+        # Rescale if grams changed
         target_kcal = kcal
         target_protein = protein_g
         target_carbs = carbs_g
@@ -456,12 +472,26 @@ def update_nutrition_entry(
                     }
                 else:
                     target_micros = None
+        elif grams is not None and existing.grams:
+            ratio = grams / float(existing.grams)
+            if target_kcal is None:
+                target_kcal = round(float(existing.kcal) * ratio, 1)
+            if target_protein is None:
+                target_protein = round(float(existing.protein_g) * ratio, 1)
+            if target_carbs is None:
+                target_carbs = round(float(existing.carbs_g) * ratio, 1)
+            if target_fat is None:
+                target_fat = round(float(existing.fat_g) * ratio, 1)
+            if target_fiber is None and existing.fiber_g is not None:
+                target_fiber = round(float(existing.fiber_g) * ratio, 1)
 
         if ts is not None:
             utc_ts, local_date = _resolve_ts_and_date(ts)
+            note = check_day(local_date)
         else:
             utc_ts = existing.ts
             local_date = existing.local_date
+            note = {}
 
         meal_val = (
             meal.value
@@ -504,43 +534,22 @@ def update_nutrition_entry(
             },
         ).one()
 
-    return {k: jsonable(v) for k, v in updated._mapping.items()}
-
-
-def delete_nutrition_entry(
-    entry_id: Annotated[int, Field(description="ID of the nutrition entry to delete")],
-) -> dict[str, Any]:
-    """Soft delete a nutrition entry."""
-    with get_engine(Role.rw).begin() as conn:
-        res = conn.execute(
-            text(
-                "UPDATE nutrition_entries SET deleted_at = now(), updated_at = now() "
-                "WHERE id = :id AND deleted_at IS NULL RETURNING id"
-            ),
-            {"id": entry_id},
-        ).first()
-        if res is None:
-            raise ToolError(f"nutrition entry {entry_id} not found")
-    return {"deleted": True, "id": entry_id}
+    return {k: jsonable(v) for k, v in updated._mapping.items()} | note
 
 
 def log_body_metric(
-    weight_kg: Annotated[
-        float | None, Field(ge=30, le=250, description="Body weight in kg (30-250)")
-    ] = None,
-    body_fat_pct: Annotated[
-        float | None, Field(ge=1, le=70, description="Body fat percentage (1-70)")
-    ] = None,
-    waist_cm: Annotated[
-        float | None, Field(ge=40, le=200, description="Waist circumference in cm (40-200)")
-    ] = None,
-    ts: Annotated[
-        dt.datetime | None, Field(description="Timestamp of the measurement (defaults to now)")
-    ] = None,
+    weight_kg: Annotated[float | None, Field(ge=30, le=250)] = None,
+    body_fat_pct: Annotated[float | None, Field(ge=1, le=70)] = None,
+    waist_cm: Annotated[float | None, Field(ge=40, le=200)] = None,
+    ts: Annotated[dt.datetime | None, Field(description="Default now")] = None,
+    confirm: Annotated[
+        bool, Field(description="Store a weight far from the recent average; ask the user first")
+    ] = False,
 ) -> dict[str, Any]:
-    """Log body weight, body fat %, or waist circumference.
+    """Log weight, body fat or waist.
 
-    Returns the entry ID and the updated 7-day average weight.
+    The first weight of a day counts (`day_weight_kg`), so logging again does not correct a
+    mistake: delete the wrong entry with delete_entry.
     """
     if weight_kg is None and body_fat_pct is None and waist_cm is None:
         raise ToolError("at least one of weight_kg, body_fat_pct, or waist_cm must be provided")
@@ -552,8 +561,24 @@ def log_body_metric(
         raise ToolError("waist_cm must be between 40 and 200 cm")
 
     utc_ts, local_date = _resolve_ts_and_date(ts)
+    note = check_day(local_date)
 
     with get_engine(Role.rw).begin() as conn:
+        if weight_kg is not None and not confirm:
+            recent = conn.execute(
+                text(
+                    "SELECT avg_7d_kg FROM v_weight_trend "
+                    "WHERE local_date BETWEEN CAST(:ld AS date) - 30 AND CAST(:ld AS date) - 1 "
+                    "ORDER BY local_date DESC LIMIT 1"
+                ),
+                {"ld": local_date},
+            ).scalar()
+            if recent is not None and abs(weight_kg / float(recent) - 1) > MAX_WEIGHT_CHANGE:
+                raise ToolError(
+                    f"{weight_kg} kg is more than {MAX_WEIGHT_CHANGE:.0%} from the recent average "
+                    f"of {rnd(recent, 0.1)} kg. Not saved: ask the user, then use confirm=true "
+                    "if it is right"
+                )
         row = conn.execute(
             text(
                 "INSERT INTO body_metrics (ts, local_date, weight_kg, body_fat_pct, "
@@ -569,36 +594,107 @@ def log_body_metric(
             },
         ).one()
 
-        trend = conn.execute(
-            text(
-                "SELECT avg_7d_kg FROM v_weight_trend "
-                "WHERE local_date <= :ld ORDER BY local_date DESC LIMIT 1"
-            ),
-            {"ld": local_date},
-        ).first()
+        weights = _day_weights(conn, local_date)
 
     return {
         "id": row.id,
         "local_date": jsonable(local_date),
         "weight_kg": weight_kg,
-        "avg_7d_kg": rnd(trend.avg_7d_kg, 0.1) if trend else None,
+        **weights,
+        **note,
     }
+
+
+def _day_weights(conn: Connection, day: dt.date) -> dict[str, Any]:
+    """The weight that counts for the day and the 7-day average up to it."""
+    row = conn.execute(
+        text(
+            "SELECT (SELECT weight_kg FROM v_body_daily WHERE local_date = :ld) AS day, "
+            "(SELECT avg_7d_kg FROM v_weight_trend WHERE local_date <= :ld "
+            " ORDER BY local_date DESC LIMIT 1) AS average"
+        ),
+        {"ld": day},
+    ).one()
+    return {"day_weight_kg": rnd(row.day, 0.01), "avg_7d_kg": rnd(row.average, 0.1)}
+
+
+class EntryKind(enum.StrEnum):
+    meal = "meal"
+    body_metric = "body_metric"
+    exercise = "exercise"
+    journal = "journal"
+    coach_log = "coach_log"
+
+
+# Table and columns of each kind. The coach log has no deleted_at: its rows go for good.
+_ENTRIES = {
+    EntryKind.meal: ("nutrition_entries", "ts, meal, description, grams, kcal, source"),
+    EntryKind.body_metric: ("body_metrics", "ts, weight_kg, body_fat_pct, waist_cm, source"),
+    EntryKind.exercise: ("exercise_sessions", "start_ts, activity_type, duration_min, source"),
+    EntryKind.journal: ("journal_entries", "local_date, behavior, amount, note, source"),
+    EntryKind.coach_log: ("coach_log", "ts, kind, title, body, source"),
+}
+
+
+def delete_entry(
+    kind: EntryKind,
+    entry_id: Annotated[
+        int | None, Field(description="Without it nothing is deleted: the day's entries are listed")
+    ] = None,
+    date: Annotated[
+        dt.date | None, Field(description="Day to list, default today (habits: yesterday)")
+    ] = None,
+) -> dict[str, Any]:
+    """Delete one entry: a meal item, weight or waist, a hand-logged workout, a journal habit or
+    a coach log entry.
+
+    Synced entries are refused, the next sync would bring them back. A coach log entry is gone
+    for good; the answer holds the last copy.
+    """
+    table, columns = _ENTRIES[kind]
+    forever = kind is EntryKind.coach_log
+    alive = "true" if forever else "deleted_at IS NULL"
+    # Table and columns come from the constant above, never from input.
+    select = f"SELECT id, {columns} FROM {table} WHERE {alive}"  # noqa: S608
+    with get_engine(Role.rw).begin() as conn:
+        if entry_id is None:
+            # log_journal writes to yesterday, so that is where its mistakes are.
+            day = date or today() - dt.timedelta(days=kind is EntryKind.journal)
+            on_day = (
+                "(ts AT TIME ZONE current_setting('TimeZone'))::date" if forever else "local_date"
+            )
+            rows = conn.execute(text(f"{select} AND {on_day} = :day ORDER BY id"), {"day": day})
+            return {"deleted": False, "local_date": jsonable(day), **tabular(rows.all())}
+
+        entry = conn.execute(text(f"{select} AND id = :id FOR UPDATE"), {"id": entry_id}).first()
+        if entry is None:
+            raise ToolError(f"{kind} entry {entry_id} not found")
+        _refuse_synced(entry.source, kind, entry_id)
+        change = (
+            f"DELETE FROM {table} WHERE id = :id"  # noqa: S608
+            if forever
+            else f"UPDATE {table} SET deleted_at = now(), updated_at = now() "  # noqa: S608
+            "WHERE id = :id RETURNING local_date"
+        )
+        result = conn.execute(text(change), {"id": entry_id})
+        answer = {"deleted": True, **{k: jsonable(v) for k, v in entry._mapping.items()}}
+        if kind is EntryKind.body_metric:
+            answer |= _day_weights(conn, result.scalar_one())
+    return answer
 
 
 def log_checkin(
     date: Annotated[
         dt.date | None,
-        Field(description="Check-in date (YYYY-MM-DD, local date; defaults to today)"),
+        Field(description="Default today"),
     ] = None,
-    energy: Annotated[int | None, Field(ge=1, le=5, description="Energy rating 1-5")] = None,
-    soreness: Annotated[int | None, Field(ge=1, le=5, description="Soreness rating 1-5")] = None,
-    stress: Annotated[int | None, Field(ge=1, le=5, description="Stress rating 1-5")] = None,
-    motivation: Annotated[
-        int | None, Field(ge=1, le=5, description="Motivation rating 1-5")
-    ] = None,
-    notes: Annotated[str | None, Field(description="Subjective comments or observations")] = None,
+    energy: Annotated[int | None, Field(ge=1, le=5)] = None,
+    soreness: Annotated[int | None, Field(ge=1, le=5)] = None,
+    stress: Annotated[int | None, Field(ge=1, le=5)] = None,
+    motivation: Annotated[int | None, Field(ge=1, le=5)] = None,
+    notes: str | None = None,
 ) -> dict[str, Any]:
-    """Log or update a subjective daily check-in (energy, soreness, stress, motivation 1-5)."""
+    """Log or update how the user feels today, each 1-5."""
     if all(v is None for v in (energy, soreness, stress, motivation, notes)):
         raise ToolError("at least one check-in field must be provided")
 
@@ -612,6 +708,7 @@ def log_checkin(
             raise ToolError(f"{name} must be between 1 and 5")
 
     d = date or today()
+    note = check_day(d)
 
     with get_engine(Role.rw).begin() as conn:
         row = conn.execute(
@@ -638,22 +735,18 @@ def log_checkin(
             },
         ).one()
 
-    return {k: jsonable(v) for k, v in row._mapping.items()}
+    return {k: jsonable(v) for k, v in row._mapping.items()} | note
 
 
 def log_exercise_session(
-    activity_type: Annotated[
-        str, Field(description="Activity type: e.g. bjj, climbing, cycling, gym, running")
-    ],
-    start_ts: Annotated[dt.datetime, Field(description="Session start timestamp")],
-    duration_min: Annotated[int, Field(ge=1, le=1440, description="Duration in minutes")],
-    notes: Annotated[str | None, Field(description="Optional session notes")] = None,
-    rpe: Annotated[int | None, Field(ge=1, le=10, description="RPE rating (1-10)")] = None,
-    avg_hr: Annotated[
-        int | None, Field(ge=30, le=250, description="Average heart rate (bpm)")
-    ] = None,
+    activity_type: Annotated[str, Field(description="e.g. bjj, climbing, cycling")],
+    start_ts: dt.datetime,
+    duration_min: Annotated[int, Field(ge=1, le=1440)],
+    notes: str | None = None,
+    rpe: Annotated[int | None, Field(ge=1, le=10)] = None,
+    avg_hr: Annotated[int | None, Field(ge=30, le=250)] = None,
 ) -> dict[str, Any]:
-    """Log an exercise session manually (e.g. for sessions when the watch was not worn)."""
+    """Log a workout by hand, for when the watch was not worn."""
     if not activity_type.strip():
         raise ToolError("activity_type cannot be empty")
     if duration_min <= 0:
@@ -671,6 +764,7 @@ def log_exercise_session(
 
     end_ts = utc_start + dt.timedelta(minutes=duration_min)
     local_date = utc_start.astimezone(tz).date()
+    note = check_day(local_date)
 
     with get_engine(Role.rw).begin() as conn:
         row = conn.execute(
@@ -691,7 +785,7 @@ def log_exercise_session(
             },
         ).one()
 
-    return {"id": row.id}
+    return {"id": row.id, **note}
 
 
 def register(server: MCPServer) -> None:
@@ -699,7 +793,7 @@ def register(server: MCPServer) -> None:
     add_tool(server, save_food, WRITE)
     add_tool(server, log_meal, WRITE)
     add_tool(server, update_nutrition_entry, UPSERT)
-    add_tool(server, delete_nutrition_entry, DESTRUCTIVE)
     add_tool(server, log_body_metric, WRITE)
     add_tool(server, log_checkin, UPSERT)
     add_tool(server, log_exercise_session, WRITE)
+    add_tool(server, delete_entry, DESTRUCTIVE)

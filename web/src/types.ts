@@ -254,7 +254,6 @@ export interface StrainResponse {
     cardio_strain: number | null;
     muscular_score: number | null;
   }[];
-  avg_week_strain: number | null;
   as_of: string | null;
 }
 
@@ -264,10 +263,10 @@ export interface NutritionResponse {
   target_kcal: number | null;
   remaining_kcal: number | null;
   phase: string | null;
-  weekly_rate_target_kg: number | null;
+  weekly_rate_target_kg: [number, number] | null;
   macros: {
     name: string;
-    val: number;
+    val: number | null;
     target: number | null;
     unit: string;
     color: string;
@@ -291,6 +290,8 @@ export interface NutritionResponse {
   energy_balance: {
     intake: number;
     tdee: number | null;
+    /** The real expenditure is within this many kcal either way. */
+    tdee_margin: number | null;
     balance: number | null;
     mean_14_balance: number | null;
     expected_weekly_change: number | null;
@@ -424,6 +425,8 @@ export interface JournalResponse {
     name: string;
     /** Next-day recovery with minus without, in percentage points. */
     difference_pp: number;
+    margin_pp: number;
+    clear: boolean;
     with_count: number;
     without_count: number;
   }[];
@@ -436,6 +439,22 @@ export interface JournalResponse {
   can_write: boolean;
   options: JournalOption[];
   as_of: string | null;
+}
+
+export interface Goal {
+  id: number;
+  name: string;
+  metric: string;
+  target_value: number | null;
+  deadline: string | null;
+  start: number | null;
+  current: number | null;
+  last_reading: string | null;
+  pct: number | null;
+  per_week: number | null;
+  projected: number | null;
+  projected_range: number[] | null;
+  on_pace: "yes" | "no" | "unclear" | "reached" | null;
 }
 
 export interface ReportResponse {
@@ -483,6 +502,7 @@ export interface ReportResponse {
     sets: number;
   }[];
   workouts_count: number;
+  goals: Goal[];
   coach_review: {
     id: number;
     title: string | null;
@@ -501,6 +521,8 @@ export interface HealthspanFactor {
   hr: number | null;
   years: number | null;
   has_data: boolean;
+  /** Key of the factor whose years include this one; the two share a row. */
+  counted_in?: string | null;
 }
 
 export interface HealthspanResponse {
@@ -508,7 +530,8 @@ export interface HealthspanResponse {
   latest: {
     week_start: string;
     delta_years: number | null;
-    pace: number | null;
+    /** Against the week `weeks` ago; null until there is one to compare with. */
+    change: { weeks: number; years: number; clear: boolean } | null;
     age: number | null;
     biological_age: number | null;
     factors_with_data: number;

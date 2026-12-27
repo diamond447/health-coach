@@ -5,7 +5,8 @@ document (revision 20261007, `https://health.googleapis.com/$discovery/rest?vers
 are tested against fixtures built from its schemas, and were checked against real
 payloads from one Fitbit device. Other devices may report fields differently: raw
 responses are kept in `raw_payloads`, so after fixing a mapper you can re-run
-`health-coach remap google` without fetching again. Intraday heart rate is the exception:
+`health-coach remap google` without fetching again. It replays the responses in the order
+they were fetched, because their ranges overlap. Intraday heart rate is the exception:
 its samples go straight to `heart_rate_samples` and `raw_payloads` keeps only the point
 count and a hash (set `HC_GOOGLE_RAW_HEART_RATE=true` to keep full responses). Re-syncs
 leave unchanged rows and payloads alone, so `updated_at` (and the tools' `as_of`) moves
@@ -52,6 +53,9 @@ How the client talks to the API:
 | `google_recent` | every 30 min | yesterday + today |
 | `google_week` | daily 04:00 | last 7 days |
 | `google_month` | Sunday 05:00 | last 30 days of sleep |
+
+After an outage (a revoked grant, a server that was off) the first run that works starts at
+the last good sync of each data type, up to 90 days back and 30 for heart rate.
 
 A revoked or expired grant alerts on the first failure with the re-auth command; other
 errors alert after three failures in a row.

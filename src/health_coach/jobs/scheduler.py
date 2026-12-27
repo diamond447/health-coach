@@ -2,7 +2,10 @@
 
 import datetime as dt
 import logging
+import signal
+import threading
 
+from apscheduler.events import EVENT_SCHEDULER_STARTED
 from apscheduler.schedulers.blocking import BlockingScheduler
 
 from health_coach.config import Settings, get_settings
@@ -48,7 +51,7 @@ def google_health(days_back: int, only: tuple[str, ...] = ()) -> None:
     from health_coach.ingest.google_health.client import GoogleHealthClient
     from health_coach.ingest.google_health.datatypes import DATA_TYPES
     from health_coach.ingest.google_health.oauth import ReauthRequired
-    from health_coach.ingest.google_health.sync import SOURCE, sync_type, window
+    from health_coach.ingest.google_health.sync import SOURCE, catch_up, sync_type, window
 
     engine = get_engine(Role.ingest)
     start, end = window(days_back)
@@ -61,7 +64,7 @@ def google_health(days_back: int, only: tuple[str, ...] = ()) -> None:
                 SOURCE,
                 spec.name,
                 lambda spec=spec: rows.append(  # type: ignore[misc]
-                    sync_type(client, engine, spec, start, end).rows
+                    sync_type(client, engine, spec, catch_up(engine, spec, start), end).rows
                 ),
                 alert_now=(ReauthRequired,),
             )
@@ -84,11 +87,17 @@ def scores_recent() -> None:
     refresh_scores(engine, days_back=1)
 
 
-def scores_week() -> None:
+# Edits reach further back than the runs above (a workout corrected in openGym, a month of
+# sleep on Sundays), and a new max heart rate or algorithm changes every day. A year is what
+# the 26 weekly healthspan estimates average.
+SCORES_HISTORY_DAYS = 365
+
+
+def scores_history() -> None:
     from health_coach.jobs.scores import refresh_scores
 
     engine = get_engine(Role.ingest)
-    refresh_scores(engine, days_back=7)
+    refresh_scores(engine, days_back=SCORES_HISTORY_DAYS)
 
 
 def healthspan_recent() -> None:
@@ -140,7 +149,7 @@ def build_scheduler(settings: Settings) -> BlockingScheduler:
         id="scores_recent",
         next_run_time=now + dt.timedelta(minutes=10),
     )
-    scheduler.add_job(scores_week, "cron", hour=4, minute=45, id="scores_week")
+    scheduler.add_job(scores_history, "cron", hour=4, minute=45, id="scores_history")
     scheduler.add_job(healthspan_recent, "cron", hour=5, minute=0, id="healthspan_recent")
     if settings.opengym_url and settings.token_key:
         scheduler.add_job(
@@ -199,11 +208,29 @@ def build_scheduler(settings: Settings) -> BlockingScheduler:
     return scheduler
 
 
+def _stop_on_sigterm(scheduler: BlockingScheduler) -> None:
+    # The worker is PID 1 of its container, where a signal without a handler does nothing:
+    # Docker would wait 10 seconds and kill it, possibly in the middle of a job.
+    # Not sys.exit() in the handler: APScheduler catches it when it is just submitting a job.
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda _signum, _frame: stop.set())
+
+    def wait_and_stop() -> None:
+        stop.wait()
+        scheduler.shutdown(wait=False)  # Python still waits for the job that is running
+
+    scheduler.add_listener(
+        lambda _event: threading.Thread(target=wait_and_stop, daemon=True).start(),
+        EVENT_SCHEDULER_STARTED,
+    )
+
+
 def run(settings: Settings | None = None) -> None:
     settings = settings or get_settings()
     if settings.ntfy_topic:
         runner.alert = _alert
     scheduler = build_scheduler(settings)
+    _stop_on_sigterm(scheduler)
     if settings.opengym_url and settings.token_key and _never_synced("opengym", "catalogue"):
         opengym_catalogue()
     log.info("worker started with %d jobs", len(scheduler.get_jobs()))

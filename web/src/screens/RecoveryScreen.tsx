@@ -1,5 +1,3 @@
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { RingDial } from "../components/RingDial";
@@ -14,33 +12,16 @@ import {
   recoveryZoneLabel,
 } from "../helpers";
 import { RecoveryResponse } from "../types";
+import { useApiData } from "../useApiData";
 
 interface RecoveryScreenProps {
   date: string;
 }
 
 export function RecoveryScreen({ date }: RecoveryScreenProps) {
-  const [data, setData] = useState<RecoveryResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const loadData = async (isRef = false) => {
-    if (isRef) setRefreshing(true);
-    else setLoading(true);
-
-    const res = await apiFetch<RecoveryResponse>(
-      `/api/recovery?date=${encodeURIComponent(date)}&days=30`
-    );
-    if (res.data) {
-      setData(res.data);
-    }
-    setLoading(false);
-    setRefreshing(false);
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [date]);
+  const { data, loading, refreshing, refresh } = useApiData<RecoveryResponse>(
+    `/api/recovery?date=${encodeURIComponent(date)}&days=30`
+  );
 
   const query = date ? `?date=${encodeURIComponent(date)}` : "";
   const dateFormatted = formatDateCzech(date);
@@ -74,7 +55,7 @@ export function RecoveryScreen({ date }: RecoveryScreenProps) {
         backHref={`/${query}`}
         backLabel="Zpět na Dnes"
         asOf={data?.as_of}
-        onRefresh={() => loadData(true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 
@@ -86,8 +67,8 @@ export function RecoveryScreen({ date }: RecoveryScreenProps) {
         </div>
       ) : data?.recovery === null || data?.recovery === undefined ? (
         <EmptyState
-          message="Recovery se počítá po synchronizaci noci"
-          submessage="Zatím nemáme dostatek nočních dat pro výpočet recovery pro tento den."
+          message="Recovery není spočítaná"
+          submessage="Objeví se, jakmile hodinky pošlou data z noci. Na začátku potřebuje aspoň 7 předchozích nocí."
         />
       ) : (
         <>
@@ -487,7 +468,7 @@ export function RecoveryScreen({ date }: RecoveryScreenProps) {
                 <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
                   <div style={{ fontSize: "14px", fontWeight: 600 }}>Žádné varování</div>
                   <div style={{ fontSize: "12px", color: "#9BA3AF" }}>
-                    Hlídá se nemoc, horečka a nízké SpO2
+                    Hlídá se nemoc, horečka a nízké SpO₂
                   </div>
                 </div>
               </>

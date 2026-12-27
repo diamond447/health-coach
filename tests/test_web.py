@@ -8,12 +8,14 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import pytest
 from sqlalchemy import Engine, text
 from starlette.testclient import TestClient
 
 from health_coach.config import Settings
 from health_coach.db.engine import Role, get_engine
 from health_coach.mcp_server.common import today
+from health_coach.web.queries.recovery import _red_sentence, _vitals_sentence
 from health_coach.web.server import create_app
 from tests.conftest import _role_url
 
@@ -104,6 +106,7 @@ def _seed_test_data(conn: Any, day: dt.date) -> None:
         inputs_data = {
             "rest_hr": 52.0,
             "hr_max": 190.0,
+            "need_tonight_min": 505,
             "baselines": {
                 "hrv": [3.95, 0.12],  # center, scale (exp(3.95) ~ 52)
                 "rhr": [54.0, 2.5],
@@ -122,7 +125,7 @@ def _seed_test_data(conn: Any, day: dt.date) -> None:
                 "algo_version, source) VALUES "
                 "(:d, :rec, 0.8, :comp, :flags, :strain, 74.0, 18.0, :muscular_score, "
                 ":zones, :acts, 12.0, 15.0, 491, 432, 14, 88, 95, 81, :bed, :wake, "
-                ":inp, 2, 'worker') "
+                ":inp, 3, 'worker') "
                 "ON CONFLICT (local_date) DO NOTHING"
             ),
             {
@@ -305,6 +308,19 @@ def _seed_test_data(conn: Any, day: dt.date) -> None:
         {"ts": dt.datetime.combine(day, dt.time(8, 0), PRAGUE)},
     )
 
+    # Goals: one with progress, one from before the metrics were a fixed list
+    conn.execute(
+        text(
+            "INSERT INTO goals (name, metric, target_value, deadline, created_at, source) VALUES "
+            "('Váha 84 kg', 'weight_kg', 84, :deadline, :ts, 'chat'), "
+            "('Dřep 140 kg', 'e1rm_kg', 140, NULL, :ts, 'chat')"
+        ),
+        {
+            "deadline": day + dt.timedelta(days=60),
+            "ts": dt.datetime.combine(day - dt.timedelta(days=21), dt.time(8, 0), PRAGUE),
+        },
+    )
+
 
 def test_web_endpoints(migrated_db: str, owner: Engine) -> None:
     """Verify all API endpoints with synthetic data in migrated_db."""
@@ -391,6 +407,7 @@ def test_web_endpoints(migrated_db: str, owner: Engine) -> None:
     assert len(data["macros"]) == 4
     assert len(data["meals"]) > 0
     assert "energy_balance" in data
+    assert "tdee_margin" in data["energy_balance"]
     assert len(data["micros"]) > 0
     assert data["micros_coverage"]["entries_with"] == 2
     assert data["micros_coverage"]["entries_total"] == 2
@@ -694,8 +711,8 @@ def _seed_healthspan(engine: Engine) -> None:
             "value": 210.0,
             "unit": "min/týden",
             "goal": "≥ 150 min",
-            "hr": 0.85,
-            "years": -1.9,
+            "hr": 0.801,
+            "years": -2.6,
             "has_data": True,
         },
         {
@@ -704,9 +721,10 @@ def _seed_healthspan(engine: Engine) -> None:
             "value": 22.0,
             "unit": "min/týden",
             "goal": "≥ 75 min",
-            "hr": 1.0,
-            "years": 0.0,
+            "hr": None,
+            "years": None,
             "has_data": True,
+            "counted_in": "moderate_activity",
         },
         {
             "key": "strength_training",
@@ -750,7 +768,7 @@ def _seed_healthspan(engine: Engine) -> None:
         },
         {
             "key": "body_composition",
-            "name": "Podíl svalové hmoty",
+            "name": "Podíl tělesného tuku",
             "value": 16.5,
             "unit": "%",
             "goal": "podle věku",
@@ -764,9 +782,9 @@ def _seed_healthspan(engine: Engine) -> None:
             w = week1 - dt.timedelta(weeks=3 - i)
             conn.execute(
                 text(
-                    "INSERT INTO healthspan_weekly (week_start, delta_years, pace, factors, "
+                    "INSERT INTO healthspan_weekly (week_start, delta_years, factors, "
                     "factors_with_data, age, algo_version, source) VALUES "
-                    "(:w, -2.6, 0.80, CAST(:f AS jsonb), 8, 42, 1, 'worker') "
+                    "(:w, -2.6, CAST(:f AS jsonb), 8, 42, 1, 'worker') "
                     "ON CONFLICT (week_start) DO UPDATE SET delta_years = EXCLUDED.delta_years"
                 ),
                 {"w": w, "f": json.dumps(factors_data)},
@@ -796,7 +814,7 @@ def test_api_healthspan(migrated_db: str, owner: Engine) -> None:
     assert data["has_enough_data"] is True
     assert data["latest"] is not None
     assert data["latest"]["delta_years"] == -2.6
-    assert data["latest"]["pace"] == 0.80
+    assert data["latest"]["change"] is None
     assert data["latest"]["age"] == 42
     assert data["latest"]["biological_age"] == 39.4
     assert data["latest"]["factors_with_data"] == 8
@@ -989,6 +1007,18 @@ def test_web_journal_writes_and_security(migrated_db: str, owner: Engine) -> Non
         },
     )
     assert res.status_code == 403
+
+    # An evening without habits stays one only until a habit is logged
+    empty_day = (dt.date.fromisoformat(log_day) - dt.timedelta(days=3)).isoformat()
+    for behavior, expected in (("none", ["none"]), ("sauna", ["sauna"]), ("none", ["sauna"])):
+        res = client.put(
+            "/api/journal/entries",
+            json={"date": empty_day, "behavior": behavior, "amount": None},
+            headers=csrf_headers,
+        )
+        assert res.status_code == 200
+        assert [e["behavior"] for e in res.json()["entries"] if e["active"]] == expected
+        assert res.json()["logged_time"] is None  # the coach logged nothing
 
     # 4. Upsert (PUT) and verify source is 'web'
     res = client.put(
@@ -1355,3 +1385,46 @@ def test_api_fixtures_match_responses(migrated_db: str, owner: Engine) -> None:
         elif not path.exists() or _shape(json.loads(path.read_text())) != _shape(res.json()):
             stale.append(name)
     assert not stale, f"stale fixtures {stale}: run HC_UPDATE_WEB_FIXTURES=1 uv run pytest"
+
+
+@pytest.mark.parametrize(
+    ("components", "sentence"),
+    [
+        ({"hrv": 1.1, "resting_hr": 0.4}, " HRV je nad tvým normálem a klidový tep pod ním."),
+        ({"hrv": 1.8, "resting_hr": -0.3}, " HRV je nad tvým normálem."),
+        ({"hrv": -0.1, "resting_hr": 2.0}, " Klidový tep je pod tvým normálem."),
+        ({"hrv": -0.1, "sleep_performance": 3.0}, ""),
+    ],
+)
+def test_recovery_summary_says_only_what_holds(components: dict[str, float], sentence: str) -> None:
+    assert _vitals_sentence([{"signal": k, "z": z} for k, z in components.items()]) == sentence
+
+
+def test_one_red_day_is_not_called_overload() -> None:
+    assert "Už druhý den" not in _red_sentence(50, [])
+    assert "Už druhý den" not in _red_sentence(None, ["temperature"])
+    assert "Už druhý den" in _red_sentence(20, [])
+    assert "Už druhý den" in _red_sentence(40, ["illness"])
+
+
+def test_a_worker_that_stopped_is_visible_from_outside(owner: Engine) -> None:
+    # Public like /healthz: the monitor has no sign-in.
+    client = TestClient(create_app(Settings(web_allowed_users=["valid_user"])))
+    assert client.get("/healthz/worker").status_code == 503
+
+    def last_run(ago: str) -> None:
+        with owner.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO sync_state (source, data_type, last_attempt_at) "
+                    "VALUES ('worker', 'scores', now() - CAST(:ago AS interval)) "
+                    "ON CONFLICT (source, data_type) DO UPDATE "
+                    "SET last_attempt_at = EXCLUDED.last_attempt_at"
+                ),
+                {"ago": ago},
+            )
+
+    last_run("40 minutes")
+    assert client.get("/healthz/worker").json() == {"status": "ok"}
+    last_run("2 hours")
+    assert client.get("/healthz/worker").status_code == 503

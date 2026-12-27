@@ -10,14 +10,14 @@ from sqlalchemy import Connection, text
 from health_coach.analytics.scores import recovery_zone
 from health_coach.mcp_server import quality
 from health_coach.mcp_server.common import today
-from health_coach.web.queries._common import CZECH_MONTHS
+from health_coach.web.queries._common import CZECH_MONTHS, activity_name
 
 
 def query_calendar(conn: Connection, month_str: str | None = None) -> dict[str, Any]:
+    current_day = today()
     if not month_str:
-        now_d = today()
-        year = now_d.year
-        month = now_d.month
+        year = current_day.year
+        month = current_day.month
     else:
         parts = month_str.split("-")
         if len(parts) != 2 or len(parts[0]) != 4 or len(parts[1]) != 2:
@@ -58,7 +58,7 @@ def query_calendar(conn: Connection, month_str: str | None = None) -> dict[str, 
         conn.execute(
             text(
                 "SELECT activity_type, count(*) AS cnt "
-                "FROM exercise_sessions WHERE local_date BETWEEN :s AND :e AND deleted_at IS NULL "
+                "FROM v_exercise WHERE local_date BETWEEN :s AND :e "
                 "GROUP BY activity_type ORDER BY cnt DESC"
             ),
             {"s": start_date, "e": end_date},
@@ -101,7 +101,9 @@ def query_calendar(conn: Connection, month_str: str | None = None) -> dict[str, 
         if rec is not None:
             rec_values.append(rec)
         if st is not None:
-            strain_values.append(st)
+            # Today's strain is still adding up
+            if curr_d < current_day:
+                strain_values.append(st)
             if st > max_strain_val:
                 max_strain_val = st
                 max_strain_date = f"{curr_d.day}. {curr_d.month}."
@@ -139,9 +141,7 @@ def query_calendar(conn: Connection, month_str: str | None = None) -> dict[str, 
     if st_count > 0:
         workouts_breakdown.append({"name": "posilování", "count": st_count})
     for ex in ex_counts:
-        act = ex["activity_type"] or "kardio"
-        name_cz = "chůze" if act == "walking" else ("běh" if act == "running" else act)
-        workouts_breakdown.append({"name": name_cz, "count": ex["cnt"]})
+        workouts_breakdown.append({"name": activity_name(ex["activity_type"]), "count": ex["cnt"]})
 
     total_workouts = st_count + sum(ex["cnt"] for ex in ex_counts)
 
@@ -162,7 +162,7 @@ def query_calendar(conn: Connection, month_str: str | None = None) -> dict[str, 
             "workouts_total": total_workouts,
             "workouts_breakdown": workouts_breakdown,
         },
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }
 
 

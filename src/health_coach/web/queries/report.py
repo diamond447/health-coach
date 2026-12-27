@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import Connection, text
 
 from health_coach.analytics.scores import calculate_strain_from_load, recovery_zone
+from health_coach.goals import open_goals
 from health_coach.mcp_server import quality
 from health_coach.mcp_server.common import jsonable
 from health_coach.web.queries._common import CZECH_WEEKDAYS, MUSCLE_LABELS, _parse_date
@@ -27,13 +28,15 @@ def query_report(
     prev_end = curr_start - dt.timedelta(days=1)
     prev_start = prev_end - dt.timedelta(days=length - 1)
 
-    # Helper for period stats
+    # Averages of what adds up during the day (strain, food) leave the unfinished today
+    # out; recovery and sleep are final in the morning.
     def _period_stats(s: dt.date, e: dt.date) -> dict[str, Any]:
         sc = (
             conn.execute(
                 text(
                     "SELECT round(avg(recovery)) AS avg_rec, "
-                    "       round(avg(strain), 1) AS avg_strain, "
+                    "       round(avg(strain) FILTER (WHERE local_date < CURRENT_DATE), 1) "
+                    "           AS avg_strain, "
                     "       round(avg(muscular_score), 1) AS avg_muscular, "
                     "       round(avg(sleep_actual_min)) AS avg_sleep, "
                     "       round(avg(sleep_consistency)) AS avg_consist "
@@ -49,7 +52,8 @@ def query_report(
             conn.execute(
                 text(
                     "SELECT cardio_load FROM daily_scores "
-                    "WHERE local_date BETWEEN :s AND :e AND cardio_load IS NOT NULL"
+                    "WHERE local_date BETWEEN :s AND :e AND local_date < CURRENT_DATE "
+                    "  AND cardio_load IS NOT NULL"
                 ),
                 {"s": s, "e": e},
             )
@@ -62,7 +66,7 @@ def query_report(
         nt = (
             conn.execute(
                 text(
-                    "SELECT round(avg(kcal)) AS avg_kcal, "
+                    "SELECT round(avg(kcal) FILTER (WHERE local_date < CURRENT_DATE)) AS avg_kcal, "
                     "       count(*) FILTER ("
                     "         WHERE protein_g >= target_protein_g"
                     "       ) AS protein_hit_days "
@@ -77,9 +81,9 @@ def query_report(
         wt_last = conn.execute(
             text(
                 "SELECT avg_7d_kg FROM v_weight_trend "
-                "WHERE local_date <= :e ORDER BY local_date DESC LIMIT 1"
+                "WHERE local_date BETWEEN :s AND :e ORDER BY local_date DESC LIMIT 1"
             ),
-            {"e": e},
+            {"s": s, "e": e},
         ).scalar()
 
         debt = conn.execute(
@@ -195,8 +199,11 @@ def query_report(
         conn.execute(
             text(
                 "SELECT id, ts, title, body FROM coach_log "
-                "WHERE kind = 'review' ORDER BY ts DESC LIMIT 1"
-            )
+                "WHERE kind = 'review' AND ts >= :start AND ts < :before "
+                "ORDER BY ts DESC LIMIT 1"
+            ),
+            # A review of the period is usually written in the days after it
+            {"start": curr_start, "before": end_date + dt.timedelta(days=length)},
         )
         .mappings()
         .first()
@@ -252,7 +259,7 @@ def query_report(
             "recovery": best_row["recovery"],
             "sleep_min": best_row["sleep_actual_min"],
         }
-        if best_row
+        if best_row and best_row != worst_row
         else None,
         "worst_day": {
             "date": worst_row["local_date"].isoformat(),
@@ -260,10 +267,11 @@ def query_report(
             "recovery": worst_row["recovery"],
             "sleep_min": worst_row["sleep_actual_min"],
         }
-        if worst_row
+        if worst_row and best_row != worst_row
         else None,
         "muscles": muscles_list,
         "workouts_count": workout_count,
+        "goals": open_goals(conn, end_date),
         "coach_review": coach_review,
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }

@@ -1,6 +1,6 @@
 # openGym Integration
 
-Integration guide and technical reference for [openGym](https://github.com/DuarteSantos8/openGym) (v1.4.1, AGPL), the workout tracker health-coach integrates with.
+Integration guide and technical reference for [openGym](https://github.com/DuarteSantos8/openGym) (v1.4.5, AGPL), the workout tracker health-coach integrates with.
 
 ---
 
@@ -32,7 +32,7 @@ The top-level `state` object contains:
 {
   "workouts": [...],
   "routines": [...],
-  "week": { "mon": "<routine-id>", "wed": "<routine-id>", ... },
+  "week": { "1": ["<routine-id>"], "3": ["<routine-id>"], ... },
   "dayPlan": { "2026-10-12": "<routine-id>", "2026-10-13": "rest", ... },
   "bodyweight": [ { "d": "2026-01-15", "w": 80, "t": 1768460400000 } ],
   "customEx": [...],
@@ -55,11 +55,11 @@ Each logged workout session:
     - `done` (bool): Whether the set was checked off as finished.
     - `rir` (num | null): Reps in reserve (0-10).
     - `rpe` (num | null): Rating of perceived exertion (6-10).
-    - `warm` (bool): `true` if marked as a warm-up set.
-    - `drop` (bool): `true` if marked as a drop set.
-    - `restPause` (bool): `true` for rest-pause sets.
-    - `side` (str | null): `"L"` or `"R"` for unilateral exercises.
-    - `c` (str | null): Set notes/comments.
+    - `phase` (str): `"warmup"` for a warm-up set (older rows: `warmup: true`).
+    - `type` (str): `"dropset"` or `"restpause"`.
+    - `sides` (object): `{"L": {...}, "R": {...}}` for unilateral exercises.
+- `note` (str): Session note.
+- `workouts` is in date order: the last one with an exercise is "last time" for it.
 - `_ts` (int): Last modified timestamp.
 
 ### Routines (`routines[]`)
@@ -69,18 +69,17 @@ Templates used to start or plan workouts:
 - `ex` (array): Exercise configurations:
   - `id` (str): Exercise ID.
   - `sets` (int): Number of target sets.
-  - `reps` (int | null): Target reps (for fixed rep targets).
-  - `repsMin` / `repsMax` (int | null): Rep range (e.g. 8-12 reps).
+  - `reps` (int): Target reps, the top of a range; without it openGym shows "3 x undefined".
+  - `repsMin` (int | null): Bottom of a range (8-12 is `reps` 12, `repsMin` 8).
   - `weight` (num | null): Default target weight.
-  - `pyramid` (bool): Whether per-set weights/reps differ across sets.
+  - `pyramid` (array | null): Target reps per set, a number or `"max"`.
   - `pyramidWeight` (num[] | null): Explicit target weights per set `[w1, w2, ...]`.
-  - `pyramidReps` (num[] | null): Explicit target reps per set `[r1, r2, ...]`.
-  - `rest` (int | null): Rest time in seconds.
-  - `superset` (str | null): Superset grouping identifier.
+  - `restSec` (int | null): Rest time in seconds.
+  - `sg` (str | null): Superset grouping identifier.
   - `prog` (str | null): Progression mode (`"double"`, `"linear"`, `"off"`).
   - `excludeFromProgression` (bool): Disable automatic progression.
   - `mode` (str | null): `"reps"`, `"time"`, or `"cardio"`.
-  - `warmUpSets` (int | null): Number of warm-up sets to prompt.
+  - `warmupSets` (int | null): Number of warm-up sets to prompt.
 
 ---
 

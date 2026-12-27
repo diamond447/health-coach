@@ -276,8 +276,9 @@ def test_bedtime_reminder_timing_and_deduplication(owner: Engine, monkeypatch: A
             conn.execute(
                 text(
                     "INSERT INTO daily_scores ("
-                    "  local_date, planned_bedtime, planned_wake, sleep_need_min, algo_version"
-                    ") VALUES (:d, :bt, :wake, 485, 1)"
+                    "  local_date, planned_bedtime, planned_wake, sleep_need_min, inputs, "
+                    "  algo_version"
+                    ") VALUES (:d, :bt, :wake, 600, jsonb_build_object('need_tonight_min', 485), 1)"
                 ),
                 {"d": day, "bt": bedtime, "wake": wake},
             )
@@ -330,8 +331,9 @@ def test_bedtime_reminder_after_midnight(owner: Engine, monkeypatch: Any) -> Non
             conn.execute(
                 text(
                     "INSERT INTO daily_scores ("
-                    "  local_date, planned_bedtime, planned_wake, sleep_need_min, algo_version"
-                    ") VALUES (:d, :bt, :wake, 480, 1)"
+                    "  local_date, planned_bedtime, planned_wake, sleep_need_min, inputs, "
+                    "  algo_version"
+                    ") VALUES (:d, :bt, :wake, 600, jsonb_build_object('need_tonight_min', 480), 1)"
                 ),
                 {"d": day, "bt": bedtime, "wake": wake},
             )

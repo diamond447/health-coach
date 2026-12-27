@@ -104,7 +104,8 @@ export function TabBar({ currentPath, date }: TabBarProps) {
         currentPath === "/trendy" ||
         currentPath === "/kalendar" ||
         currentPath === "/denik" ||
-        currentPath === "/prehled",
+        currentPath === "/prehled" ||
+        currentPath === "/healthspan",
       icon: (
         <svg
           width="24"

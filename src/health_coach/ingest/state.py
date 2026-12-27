@@ -49,6 +49,18 @@ def mark_success(conn: Connection, source: str, data_type: str, cursor: str | No
     )
 
 
+def clear_failures(conn: Connection, source: str, data_type: str) -> None:
+    """End a row of failures after a run that worked; nothing to do without one."""
+    conn.execute(
+        text(
+            "UPDATE sync_state SET last_success_at = :now, last_attempt_at = :now, "
+            "last_error = NULL, error_count = 0, updated_at = now() "
+            "WHERE source = :source AND data_type = :data_type AND error_count > 0"
+        ),
+        {"source": source, "data_type": data_type, "now": dt.datetime.now(dt.UTC)},
+    )
+
+
 def mark_failure(conn: Connection, source: str, data_type: str, error: str) -> int:
     """Record a failed run; returns the number of consecutive failures."""
     count: int = conn.execute(

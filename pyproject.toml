@@ -61,7 +61,10 @@ mypy_path = "src"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-markers = ["perf: performance smoke tests on a seeded multi-year history"]
+markers = [
+    "perf: performance smoke tests on a seeded multi-year history",
+    "live: talks to a real openGym and to GitHub (HC_TEST_OPENGYM_URL)",
+]
 
 [[tool.mypy.overrides]]
 module = ["apscheduler.*"]

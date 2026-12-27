@@ -1,10 +1,10 @@
-# Weekly review and alerts
+# Weekly review, morning plan and alerts
 
 ## In the worker
 
 | Job | When | What |
 | --- | --- | --- |
-| Data-quality check | daily 09:00 | ntfy message "Data check" when a source has not synced for 24 h, a sync keeps failing, nutrition was logged on fewer than 5 of the last 7 days, or there were fewer than 3 weigh-ins |
+| Data-quality check | daily 09:00 | ntfy message "Data check" when a source has not synced for 24 h, a sync keeps failing; on Mondays also when nutrition was logged on fewer than 5 days of the past week, or there were fewer than 3 weigh-ins |
 | Morning recovery | every 10 min 05:00–11:50 | ntfy push with recovery %, zone, strain target, and sleep duration once scores and main sleep exist |
 | Bedtime reminder | every 5 min | ntfy reminder starting 30 min before planned bedtime with bedtime, sleep need, and alarm/wake time |
 | Failure alerts | on failure | ntfy alert after 3 failures in a row of one sync; a revoked Google grant alerts at once with the re-auth command |
@@ -30,6 +30,22 @@ Instead of a scheduled task you can run the same prompt headless from any machin
 has a Claude login and the connector configured, for example
 `claude -p "Use the weekly_review prompt of the health-coach connector"` from cron.
 
-The optional morning brief works the same way: a daily 07:30 task asking for
-`get_recovery_status` and today's planned session (`get_planned` of the fit connector), sent with
-`send_notification`.
+## Morning plan in Claude
+
+Every morning Claude can recommend the day's activity (gym, a run, another sport, or rest with
+stretching) from last night's recovery, the open goals, the coach log, the recent load and the
+session planned in openGym, and send it to the phone. The procedure is the prompt
+`morning_plan` (`src/health_coach/prompts/morning_plan.md`).
+
+1. In the same project create a second scheduled task: daily, with the text of
+   `morning_plan.md` as the prompt (or "Use the morning_plan prompt of the health-coach
+   connector"). Enable the fit connector too, so that it sees the planned session.
+2. Set the time 45 to 60 minutes after you usually get up. The recovery needs the night from
+   the watch: it syncs every 30 minutes and the scores follow 10 minutes later. The "Morning
+   recovery" notification comes when they are ready. If they are not when the task runs, the
+   recommendation says so and goes by the plan and the load.
+3. Run the task once by hand and allow the tools it asks for permanently (`send_notification`
+   and `write_coach_log` write), otherwise it waits for a confirmation in the morning.
+
+The recommendation is saved in the coach log with the tag `morning`, so the coach knows it in
+other conversations and on the next day.

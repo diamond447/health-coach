@@ -18,7 +18,6 @@ V_DAILY_NUMERIC_COLUMNS = frozenset(
         "skin_temp_delta",
         "sleep_min",
         "sleep_efficiency",
-        "sleep_score",
         "sleep_deep_min",
         "sleep_rem_min",
         "kcal_in",
@@ -40,6 +39,33 @@ V_DAILY_NUMERIC_COLUMNS = frozenset(
         "exercise_min",
     }
 )
+
+# From daily_scores.
+SCORE_COLUMNS = frozenset({"recovery", "strain", "sleep_performance", "sleep_debt_min"})
+
+# Known in the morning; everything else adds up until midnight.
+_FINAL_IN_THE_MORNING = frozenset(
+    {
+        "resting_hr",
+        "hrv_rmssd_ms",
+        "spo2_avg",
+        "breathing_rate",
+        "skin_temp_delta",
+        "sleep_min",
+        "sleep_efficiency",
+        "sleep_deep_min",
+        "sleep_rem_min",
+        "target_kcal",
+        "target_protein_g",
+        "weight_kg",
+        "body_fat_pct",
+        "energy",
+        "soreness",
+        "stress",
+        "motivation",
+    }
+)
+UNFINISHED_TODAY = (V_DAILY_NUMERIC_COLUMNS - _FINAL_IN_THE_MORNING) | {"strain"}
 
 
 def compute_metric_change(

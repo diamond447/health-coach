@@ -208,7 +208,8 @@ def run_bedtime_reminder(
     with engine.begin() as conn:
         rows = conn.execute(
             text(
-                "SELECT local_date, planned_bedtime, planned_wake, sleep_need_min "
+                "SELECT local_date, planned_bedtime, planned_wake, "
+                "       CAST(inputs ->> 'need_tonight_min' AS integer) AS need_tonight_min "
                 "FROM daily_scores "
                 "WHERE local_date IN (:yesterday, :today) AND planned_bedtime IS NOT NULL "
                 "ORDER BY local_date DESC"
@@ -249,7 +250,7 @@ def run_bedtime_reminder(
         title, body = format_bedtime_reminder(
             planned_bedtime=matching_bedtime,
             planned_wake=matching_row.planned_wake,
-            sleep_need_min=matching_row.sleep_need_min,
+            sleep_need_min=matching_row.need_tonight_min,
             tz=tz,
             lang=settings.notify_lang,
         )

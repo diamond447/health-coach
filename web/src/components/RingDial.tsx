@@ -28,27 +28,29 @@ export function RingDial({
   ariaLabel,
 }: RingDialProps) {
   const radius = 60 - strokeWidth / 2;
-  const dash = value !== null && value !== undefined ? ringDash(value, max, radius) : `0 ${2 * Math.PI * radius}`;
-  const shownVal = displayValue !== undefined ? displayValue : value !== null && value !== undefined ? Math.round(value).toString() : "–";
+  const known = value !== null && value !== undefined;
+  const shownVal = displayValue !== undefined ? displayValue : known ? Math.round(value).toString() : "–";
 
   const isLarge = size >= 180;
   const isMedium = size >= 130 && size < 180;
 
   return (
-    <div style={{ position: "relative", width: `${size}px`, height: `${size}px`, flexShrink: 0 }}>
-      <svg width={size} height={size} viewBox="0 0 120 120" role="img" aria-label={ariaLabel}>
+    <div style={{ position: "relative", width: `${size}px`, maxWidth: "100%", aspectRatio: "1", flexShrink: 0 }}>
+      <svg width="100%" height="100%" viewBox="0 0 120 120" role="img" aria-label={ariaLabel}>
         <circle cx="60" cy="60" r={radius} fill="none" stroke={bgStroke} stroke-width={strokeWidth} />
-        <circle
-          cx="60"
-          cy="60"
-          r={radius}
-          fill="none"
-          stroke={color}
-          stroke-width={strokeWidth}
-          stroke-linecap="round"
-          stroke-dasharray={dash}
-          transform="rotate(-90 60 60)"
-        />
+        {known && (
+          <circle
+            cx="60"
+            cy="60"
+            r={radius}
+            fill="none"
+            stroke={color}
+            stroke-width={strokeWidth}
+            stroke-linecap="round"
+            stroke-dasharray={ringDash(value, max, radius)}
+            transform="rotate(-90 60 60)"
+          />
+        )}
       </svg>
       <div
         style={{
@@ -70,7 +72,7 @@ export function RingDial({
           }}
         >
           {shownVal}
-          {unit && (
+          {unit && known && (
             <span
               style={{
                 fontSize: isLarge ? "24px" : isMedium ? "17px" : "14px",

@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import Connection, text
 
 from health_coach.mcp_server import quality
+from health_coach.mcp_server.common import today
 from health_coach.mcp_server.tools.discovery import current_targets
 from health_coach.web.queries._common import _parse_date
 
@@ -49,32 +50,30 @@ def query_activity(conn: Connection, date_str: str | None = None, days: int = 30
         calories_series.append({"date": d_str, "val": cal})
         curr_d += dt.timedelta(days=1)
 
-    valid_steps = [s["val"] for s in steps_series if s["val"] is not None]
-    avg_steps = round(sum(valid_steps) / len(valid_steps)) if valid_steps else None
+    # Today is not over yet: the charts show it, the averages leave it out
+    today_iso = today().isoformat()
 
-    valid_act = [s["val"] for s in active_series if s["val"] is not None]
-    avg_active = round(sum(valid_act) / len(valid_act)) if valid_act else None
-
-    valid_cal = [s["val"] for s in calories_series if s["val"] is not None]
-    avg_cal = round(sum(valid_cal) / len(valid_cal)) if valid_cal else None
+    def _average(series: list[dict[str, Any]]) -> int | None:
+        values = [p["val"] for p in series if p["val"] is not None and p["date"] < today_iso]
+        return round(sum(values) / len(values)) if values else None
 
     return {
         "date": target_date.isoformat(),
         "days": days,
         "steps": {
-            "avg": avg_steps,
+            "avg": _average(steps_series),
             "target": step_target,
             "series": steps_series,
         },
         "active_minutes": {
-            "avg": avg_active,
+            "avg": _average(active_series),
             "series": active_series,
         },
         "calories_out": {
-            "avg": avg_cal,
+            "avg": _average(calories_series),
             "series": calories_series,
         },
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }
 
 

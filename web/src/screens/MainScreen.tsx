@@ -1,5 +1,3 @@
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { RingDial } from "../components/RingDial";
@@ -15,6 +13,7 @@ import {
   strainColor,
 } from "../helpers";
 import { DayResponse } from "../types";
+import { useApiData } from "../useApiData";
 
 interface MainScreenProps {
   date: string;
@@ -22,25 +21,9 @@ interface MainScreenProps {
 }
 
 export function MainScreen({ date, onDateChange }: MainScreenProps) {
-  const [data, setData] = useState<DayResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const loadData = async (isRef = false) => {
-    if (isRef) setRefreshing(true);
-    else setLoading(true);
-
-    const res = await apiFetch<DayResponse>(`/api/day?date=${encodeURIComponent(date)}`);
-    if (res.data) {
-      setData(res.data);
-    }
-    setLoading(false);
-    setRefreshing(false);
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [date]);
+  const { data, loading, refreshing, refresh } = useApiData<DayResponse>(
+    `/api/day?date=${encodeURIComponent(date)}`
+  );
 
   const query = date ? `?date=${encodeURIComponent(date)}` : "";
 
@@ -50,7 +33,7 @@ export function MainScreen({ date, onDateChange }: MainScreenProps) {
         date={date}
         onDateChange={onDateChange}
         asOf={data?.as_of}
-        onRefresh={() => loadData(true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 
@@ -88,7 +71,7 @@ export function MainScreen({ date, onDateChange }: MainScreenProps) {
                 max={100}
                 unit="%"
                 color={sleepColor(data?.scores.sleep_performance)}
-                ariaLabel={`Spánek ${data?.scores.sleep_performance ?? 0} procent`}
+                ariaLabel={`Spánek ${data?.scores.sleep_performance ?? "–"} procent`}
                 sublabel="SPÁNEK"
                 sublabelColor="#B8B0FF"
               />
@@ -110,7 +93,7 @@ export function MainScreen({ date, onDateChange }: MainScreenProps) {
                 max={100}
                 unit="%"
                 color={recoveryColor(data?.scores.recovery)}
-                ariaLabel={`Recovery ${data?.scores.recovery ?? 0} procent`}
+                ariaLabel={`Recovery ${data?.scores.recovery ?? "–"} procent`}
                 sublabel="RECOVERY"
                 sublabelColor={recoveryColor(data?.scores.recovery)}
               />
@@ -136,14 +119,14 @@ export function MainScreen({ date, onDateChange }: MainScreenProps) {
                     : "–"
                 }
                 color={strainColor()}
-                ariaLabel={`Strain ${data?.scores.strain ?? 0} z 21`}
+                ariaLabel={`Strain ${data?.scores.strain ?? "–"} z 21`}
                 sublabel="STRAIN"
                 sublabelColor="#7DB8FF"
               />
               {data?.scores && data.scores.strain !== null && data.scores.strain !== undefined && (
                 <div style={{ fontSize: "11px", color: "#9BA3AF", textAlign: "center", whiteSpace: "nowrap" }}>
                   kardio {data.scores.cardio_strain !== null && data.scores.cardio_strain !== undefined ? formatDecimal(data.scores.cardio_strain, 1) : "–"}
-                  {" · "}
+                  <br />
                   {data.scores.muscular_score !== null && data.scores.muscular_score !== undefined
                     ? `svaly ${data.scores.muscular_score} %`
                     : "žádné posilování"}
@@ -168,7 +151,7 @@ export function MainScreen({ date, onDateChange }: MainScreenProps) {
               }}
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-                <div style={{ fontSize: "15px", fontWeight: 700 }}>Doporučený strain na dnes</div>
+                <div style={{ fontSize: "15px", fontWeight: 700 }}>Doporučený strain</div>
                 <div style={{ fontSize: "15px", fontWeight: 700, color: "#7DB8FF" }}>
                   {Math.round(data.scores.strain_target_low)}–{Math.round(data.scores.strain_target_high)}
                 </div>
@@ -176,15 +159,18 @@ export function MainScreen({ date, onDateChange }: MainScreenProps) {
 
               {(() => {
                 const cur = data.scores.strain ?? 0;
-                const low = data.scores.strain_target_low;
-                const high = data.scores.strain_target_high;
+                // Counted from the range as shown above, not from its hidden decimals.
+                const low = Math.round(data.scores.strain_target_low);
+                const high = Math.round(data.scores.strain_target_high);
                 const pctCur = Math.min(100, Math.max(0, (cur / 21) * 100));
                 const pctTargetLeft = Math.min(100, Math.max(0, (low / 21) * 100));
                 const pctTargetWidth = Math.min(100 - pctTargetLeft, Math.max(0, ((high - low) / 21) * 100));
                 const remLow = Math.max(0, low - cur);
                 const remHigh = Math.max(0, high - cur);
                 const remText =
-                  cur >= high
+                  cur > high
+                    ? `${formatDecimal(cur - high, 1)} nad doporučením`
+                    : cur >= low
                     ? "Cíl splněn"
                     : `Zatím ${formatDecimal(cur, 1)} · zbývá ~${formatDecimal(remLow, 1)}–${formatDecimal(remHigh, 1)}`;
 
@@ -247,8 +233,8 @@ export function MainScreen({ date, onDateChange }: MainScreenProps) {
             </div>
           ) : (
             <EmptyState
-              message="Doporučený strain zatím není spočítán"
-              submessage="Počítá se po probuzení z ranní recovery."
+              message="Doporučený strain není spočítaný"
+              submessage="Počítá se z ranní recovery."
             />
           )}
 
@@ -306,8 +292,8 @@ export function MainScreen({ date, onDateChange }: MainScreenProps) {
             </div>
           ) : (
             <EmptyState
-              message="Recovery se počítá po synchronizaci noci"
-              submessage="Jakmile náramek zaznamená noční spánek a probuzení, skóre se zobrazí zde."
+              message="Recovery není spočítaná"
+              submessage="Objeví se, jakmile hodinky pošlou data z noci. Na začátku potřebuje aspoň 7 předchozích nocí."
             />
           )}
 
@@ -541,7 +527,7 @@ export function MainScreen({ date, onDateChange }: MainScreenProps) {
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "12px" }}>
               <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
-                <div style={{ fontSize: "12px", color: "#9BA3AF" }}>SpO2</div>
+                <div style={{ fontSize: "12px", color: "#9BA3AF" }}>SpO₂</div>
                 <div style={{ fontSize: "17px", fontWeight: 700 }}>
                   {data?.vitals.spo2_avg !== null && data?.vitals.spo2_avg !== undefined
                     ? `${Math.round(data.vitals.spo2_avg)} %`

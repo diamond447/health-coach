@@ -1,5 +1,3 @@
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { RingDial } from "../components/RingDial";
@@ -15,6 +13,7 @@ import {
   strainColor,
 } from "../helpers";
 import { StrainResponse } from "../types";
+import { useApiData } from "../useApiData";
 
 interface StrainScreenProps {
   date: string;
@@ -22,25 +21,9 @@ interface StrainScreenProps {
 }
 
 export function StrainScreen({ date, onDateChange }: StrainScreenProps) {
-  const [data, setData] = useState<StrainResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const loadData = async (isRef = false) => {
-    if (isRef) setRefreshing(true);
-    else setLoading(true);
-
-    const res = await apiFetch<StrainResponse>(`/api/strain?date=${encodeURIComponent(date)}`);
-    if (res.data) {
-      setData(res.data);
-    }
-    setLoading(false);
-    setRefreshing(false);
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [date]);
+  const { data, loading, refreshing, refresh } = useApiData<StrainResponse>(
+    `/api/strain?date=${encodeURIComponent(date)}`
+  );
 
   const dateFormatted = formatDateCzech(date);
 
@@ -77,7 +60,7 @@ export function StrainScreen({ date, onDateChange }: StrainScreenProps) {
         date={date}
         onDateChange={onDateChange}
         asOf={data?.as_of}
-        onRefresh={() => loadData(true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 

@@ -158,7 +158,10 @@ def query_sleep(conn: Connection, date_str: str | None = None, days: int = 30) -
     tonight_plan = {
         "planned_bedtime": jsonable(score_row["planned_bedtime"]) if score_row else None,
         "planned_wake": jsonable(score_row["planned_wake"]) if score_row else None,
-        "sleep_need_min": score_row["sleep_need_min"] if score_row else base_need,
+        # The row's own sleep_need_min is the need of the night that ended today.
+        "sleep_need_min": (
+            (score_row["inputs"] or {}).get("need_tonight_min") if score_row else base_need
+        ),
         "today_strain": float(score_row["strain"])
         if score_row and score_row.get("strain") is not None
         else None,
@@ -193,7 +196,7 @@ def query_sleep(conn: Connection, date_str: str | None = None, days: int = 30) -
         },
         "week": week_list,
         "tonight_plan": tonight_plan,
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }
 
 

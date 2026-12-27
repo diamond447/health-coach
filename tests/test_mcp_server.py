@@ -2,7 +2,7 @@ import json
 
 from starlette.testclient import TestClient
 
-from health_coach.mcp_server.server import create_server, without_titles
+from health_coach.mcp_server.server import create_server, lean_schema
 
 
 def test_healthz() -> None:
@@ -18,7 +18,10 @@ async def test_tool_list_is_lean() -> None:
 
     async with Client(create_server()) as client:
         tools = (await client.list_tools()).tools
-    assert len(tools) > 30
+    # What every conversation pays before the first question: 37,000 characters until
+    # December 2026.
+    size = sum(len(t.name + (t.description or "") + json.dumps(t.input_schema)) for t in tools)
+    assert size < 21_000
     for tool in tools:
         assert tool.output_schema is None, tool.name
         schema = json.dumps(tool.input_schema)
@@ -28,19 +31,24 @@ async def test_tool_list_is_lean() -> None:
     assert "activity_type" in log_session.input_schema["properties"]
 
 
-def test_without_titles_keeps_properties_named_title() -> None:
+def test_lean_schema() -> None:
     schema = {
         "title": "Args",
         "type": "object",
         "properties": {
             "title": {"title": "Title", "type": "string"},
-            "day": {"anyOf": [{"type": "string"}, {"type": "null"}], "title": "Day"},
+            "day": {
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": None,
+                "description": "Local day",
+                "title": "Day",
+            },
         },
     }
-    assert without_titles(schema) == {
+    assert lean_schema(schema) == {
         "type": "object",
         "properties": {
             "title": {"type": "string"},
-            "day": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "day": {"type": "string", "description": "Local day"},
         },
     }

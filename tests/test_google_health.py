@@ -1,9 +1,11 @@
 import datetime as dt
 import json
 import urllib.parse
+from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -11,7 +13,7 @@ from cryptography.fernet import Fernet
 from pydantic import SecretStr
 from sqlalchemy import Connection, Engine, text
 
-from health_coach.config import Settings
+from health_coach.config import Settings, get_settings
 from health_coach.crypto import TokenKeyError, decrypt, encrypt
 from health_coach.db.engine import Role, get_engine
 from health_coach.ingest.google_health import oauth
@@ -20,6 +22,7 @@ from health_coach.ingest.google_health.client import GoogleHealthClient
 from health_coach.ingest.google_health.datatypes import BY_NAME, DATA_TYPES, DataTypeSpec
 
 KEY = Fernet.generate_key().decode()
+TZ = ZoneInfo("Europe/Prague")
 
 
 def settings() -> Settings:
@@ -194,6 +197,40 @@ def test_backfill_resumes_after_failure(owner: Engine) -> None:
     gh_sync.backfill(resumed, engine, since, [spec], today)
     assert resumed.calls[0][1] == dt.date(2026, 1, 29)  # continues where it stopped
     assert resumed.calls[-1][2] == today + dt.timedelta(days=1)
+
+
+def test_a_sync_after_an_outage_starts_at_the_last_good_one(owner: Engine) -> None:
+    tz = get_settings().tz
+    today = dt.datetime.now(tz).date()
+    start = today - dt.timedelta(days=1)
+    steps, heart_rate = BY_NAME["steps"], BY_NAME["heart-rate"]
+
+    def last_success(days_ago: int) -> None:
+        with owner.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO sync_state (source, data_type, last_success_at) "
+                    "SELECT 'google_health', t, :ts FROM unnest(CAST(:types AS text[])) t "
+                    "ON CONFLICT (source, data_type) DO UPDATE SET last_success_at = :ts"
+                ),
+                {
+                    "ts": dt.datetime.combine(today - dt.timedelta(days=days_ago), dt.time(12), tz),
+                    "types": [steps.name, heart_rate.name],
+                },
+            )
+
+    with owner.begin() as conn:
+        conn.execute(text("DELETE FROM sync_state WHERE source = 'google_health'"))
+    assert gh_sync.catch_up(owner, steps, start) == start  # nothing to catch up with yet
+    last_success(0)
+    assert gh_sync.catch_up(owner, steps, start) == start
+    week = today - dt.timedelta(days=7)
+    assert gh_sync.catch_up(owner, steps, week) == week
+    last_success(20)
+    assert gh_sync.catch_up(owner, steps, start) == today - dt.timedelta(days=21)
+    last_success(200)
+    assert gh_sync.catch_up(owner, steps, start) == today - dt.timedelta(days=90)
+    assert gh_sync.catch_up(owner, heart_rate, start) == today - dt.timedelta(days=30)
 
 
 def test_client_pages_and_auth(owner: Engine) -> None:
@@ -825,3 +862,190 @@ def test_heart_rate_payload_is_kept_as_summary(
     finally:
         monkeypatch.delenv("HC_GOOGLE_RAW_HEART_RATE")
         get_settings.cache_clear()
+
+
+def _granted_client(api: Callable[[httpx.Request], httpx.Response]) -> GoogleHealthClient:
+    """A client with a stored grant; every token request returns a new access token."""
+    issued = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal issued
+        if request.url.host != "oauth2.googleapis.com":
+            return api(request)
+        issued += 1
+        body = {"access_token": f"at-{issued}", "refresh_token": "rt", "expires_in": 3600}
+        return httpx.Response(200, json=body)
+
+    engine = get_engine(Role.ingest)
+    transport = httpx.MockTransport(handler)
+    req = oauth.start_consent(settings())
+    redirected = f"http://localhost:8765/callback?state={req.state}&code=c"
+    oauth.finish_consent(engine, settings(), req, redirected, transport)
+    return GoogleHealthClient(engine, settings(), transport)
+
+
+def test_client_replaces_a_token_revoked_before_it_expired(owner: Engine) -> None:
+    def api(request: httpx.Request) -> httpx.Response:
+        if request.headers["Authorization"] == "Bearer at-1":
+            return httpx.Response(401)
+        return httpx.Response(200, json={"dataPoints": []})
+
+    with _granted_client(api) as client:
+        payload = client.fetch(BY_NAME["sleep"], dt.date(2026, 1, 1), dt.date(2026, 1, 2))
+    assert payload == {"pages": [{"dataPoints": []}]}
+
+
+def test_client_refuses_a_cut_off_answer(owner: Engine) -> None:
+    def api(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"dataPoints": [], "nextPageToken": "more"})
+
+    with _granted_client(api) as client, pytest.raises(RuntimeError, match="more than 50 pages"):
+        client.fetch(BY_NAME["sleep"], dt.date(2026, 1, 1), dt.date(2026, 1, 2))
+
+
+def _food(grams: float | None, name: str = "nutr-1") -> dict[str, Any]:
+    entry: dict[str, Any] = _load_fixture("nutrition-log")["dataPoints"][0]
+    entry["name"] = f"users/me/dataTypes/nutrition-log/dataPoints/{name}"
+    entry["nutritionLog"]["serving"] = (
+        {"amount": 1, "foodMeasurementUnitDisplayName": "piece"}
+        if grams is None
+        else {"amount": grams, "foodMeasurementUnitDisplayName": "g"}
+    )
+    return entry
+
+
+@pytest.mark.parametrize(
+    ("levels", "minutes"),
+    [({"LIGHT": 180}, 0), ({"LIGHT": 180, "MODERATE": 5, "VIGOROUS": 2}, 7), ({}, 0)],
+)
+def test_light_minutes_are_not_active_minutes(levels: dict[str, int], minutes: int) -> None:
+    rollup = [{"activityLevel": k, "activeMinutesSum": str(v)} for k, v in levels.items()]
+    point = {"activeMinutes": {"activeMinutesRollupByActivityLevel": rollup}}
+    assert gh_sync.DAILY_FIELDS["active-minutes"].value(point) == minutes
+
+
+def test_remap_keeps_what_a_later_fetch_added(owner: Engine) -> None:
+    """The nightly week is fetched last but starts first."""
+    engine = get_engine(Role.ingest)
+    spec = BY_NAME["nutrition-log"]
+    recent = (dt.date(2026, 9, 30), dt.date(2026, 10, 2))
+    week = (dt.date(2026, 9, 26), dt.date(2026, 10, 4))
+    for (start, end), points, fetched in (
+        (recent, [], "2026-10-01T21:30:00Z"),
+        (week, [_food(400)], "2026-10-03T02:00:00Z"),
+    ):
+        with engine.begin() as conn:
+            gh_sync.store_and_map(conn, spec, start, end, {"dataPoints": points}, TZ)
+            conn.execute(
+                text("UPDATE raw_payloads SET fetched_at = :f WHERE range_start = :s"),
+                {"f": fetched, "s": dt.datetime.combine(start, dt.time(), TZ)},
+            )
+    gh_sync.remap(engine)
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT deleted_at FROM nutrition_entries")).all() == [(None,)]
+
+
+def test_food_logged_without_a_weight_is_not_a_library_food(owner: Engine) -> None:
+    engine = get_engine(Role.ingest)
+    spec = BY_NAME["nutrition-log"]
+    day = dt.date(2026, 10, 1)
+    foods = text("SELECT kcal_100g, default_serving_g FROM foods")
+
+    def sync(*points: dict[str, Any]) -> None:
+        with engine.begin() as conn:
+            payload = {"dataPoints": list(points)}
+            gh_sync.store_and_map(conn, spec, day, day + dt.timedelta(days=1), payload, TZ)
+
+    sync(_food(None))
+    with engine.connect() as conn:
+        assert conn.execute(foods).all() == []
+        assert conn.execute(text("SELECT kcal, food_id FROM nutrition_entries")).all() == [
+            (Decimal("650.0"), None)
+        ]
+    sync(_food(None), _food(400, "nutr-2"))
+    with engine.connect() as conn:
+        assert conn.execute(foods).all() == [(Decimal("162.5"), Decimal("400.0"))]
+
+
+def test_remap_drops_foods_with_values_per_serving(owner: Engine) -> None:
+    with owner.begin() as conn:
+        for food, grams in (("piece", None), ("bowl", 400)):
+            conn.execute(
+                text(
+                    "WITH f AS (INSERT INTO foods (name, kcal_100g, protein_100g, carbs_100g,"
+                    " fat_100g, default_serving_g, source) VALUES (:n, 650, 45, 70, 15, 100,"
+                    " 'google_health')"
+                    " RETURNING id) "
+                    "INSERT INTO nutrition_entries (source, external_id, ts, local_date, meal,"
+                    " food_id, description, grams, kcal, protein_g, carbs_g, fat_g, confidence) "
+                    "SELECT 'google_health', :n, now(), '2026-10-01', 'lunch', id, :n, :g,"
+                    " 650, 45, 70, 15, 'exact' FROM f"
+                ),
+                {"n": food, "g": grams},
+            )
+    gh_sync.remap(get_engine(Role.ingest))
+    with owner.connect() as conn:
+        assert conn.execute(text("SELECT name FROM foods")).scalars().all() == ["bowl"]
+        rows = conn.execute(
+            text("SELECT description, kcal, food_id IS NULL FROM nutrition_entries ORDER BY 1")
+        ).all()
+    assert rows == [("bowl", Decimal("650.0"), False), ("piece", Decimal("650.0"), True)]
+
+
+def _sleep_point(name: str, start: str, end: str, asleep: int, main: bool) -> dict[str, Any]:
+    day = {"year": 2026, "month": 10, "day": 1}
+    return {
+        "name": name,
+        "sleep": {
+            "interval": {"startTime": start, "endTime": end, "civilEndTime": {"date": day}},
+            "summary": {"minutesAsleep": str(asleep), "minutesInSleepPeriod": str(asleep + 10)},
+            "metadata": {"mainSleep": main},
+            "stages": [{"startTime": start, "endTime": end, "type": "LIGHT"}],
+        },
+    }
+
+
+def test_interrupted_night_is_one_night(owner: Engine) -> None:
+    """Awake 02:00-03:30: Google sends two sleeps and calls the longer one main."""
+    tz = ZoneInfo("Europe/Prague")
+    d1, d2 = dt.date(2026, 9, 30), dt.date(2026, 10, 2)
+    payload = {
+        "dataPoints": [
+            _sleep_point("nap", "2026-10-01T12:00:00Z", "2026-10-01T12:40:00Z", 30, False),
+            _sleep_point("late", "2026-10-01T01:30:00Z", "2026-10-01T05:10:00Z", 210, True),
+            _sleep_point("early", "2026-09-30T21:00:00Z", "2026-10-01T00:00:00Z", 170, False),
+            _sleep_point("phone", "2026-10-01T01:40:00Z", "2026-10-01T05:00:00Z", 200, False),
+        ]
+    }
+    query = text(
+        "SELECT external_id, duration_min, time_in_bed_min, efficiency, minutes_awake, is_main, "
+        "start_ts, end_ts, updated_at FROM sleep_sessions ORDER BY start_ts"
+    )
+    with owner.begin() as conn:
+        gh_sync.store_and_map(conn, BY_NAME["sleep"], d1, d2, payload, tz)
+    with owner.connect() as conn:
+        night, phone, nap = conn.execute(query).all()
+        stages = (
+            conn.execute(
+                text(
+                    "SELECT stage FROM sleep_stages st JOIN sleep_sessions s ON s.id = session_id "
+                    "WHERE is_main ORDER BY st.start_ts"
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert (night.external_id, night.is_main) == ("late", True)
+    assert (night.duration_min, night.time_in_bed_min) == (380, 180 + 90 + 220)
+    assert (night.minutes_awake, night.efficiency) == (90, 78)
+    assert night.start_ts == dt.datetime(2026, 9, 30, 21, 0, tzinfo=dt.UTC)
+    assert night.end_ts == dt.datetime(2026, 10, 1, 5, 10, tzinfo=dt.UTC)
+    assert stages == ["light", "awake", "light"]
+    assert (phone.external_id, phone.is_main) == ("phone", False)  # the same hours again
+    assert (nap.external_id, nap.is_main, nap.duration_min) == ("nap", False, 30)
+
+    # The same answer again writes nothing.
+    with owner.begin() as conn:
+        gh_sync.store_and_map(conn, BY_NAME["sleep"], d1, d2, payload, tz)
+    with owner.connect() as conn:
+        assert conn.execute(query).first() == night

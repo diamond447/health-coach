@@ -166,6 +166,7 @@ def _build_vitals_history(conn: Connection, target_date: dt.date, days: int) -> 
         )
         curr_d += dt.timedelta(days=1)
 
+    previous = scores_map.get(target_date - dt.timedelta(days=1))
     return {
         "start_date": start_date,
         "hrv_series": hrv_series,
@@ -180,7 +181,35 @@ def _build_vitals_history(conn: Connection, target_date: dt.date, days: int) -> 
         "latest_skin_temp_band": latest_skin_temp_band,
         "today_vitals": vitals_map.get(target_date),
         "today_scores": scores_map.get(target_date),
+        "previous_recovery": previous["recovery"] if previous else None,
     }
+
+
+def _vitals_sentence(components: list[dict[str, Any]]) -> str:
+    """What HRV and resting heart rate really say; a positive z is good for both."""
+    z = {c["signal"]: c["z"] for c in components}
+    hrv, rhr = z.get("hrv"), z.get("resting_hr")
+    if hrv is not None and hrv > 0 and rhr is not None and rhr > 0:
+        return " HRV je nad tvým normálem a klidový tep pod ním."
+    if hrv is not None and hrv > 0:
+        return " HRV je nad tvým normálem."
+    if rhr is not None and rhr > 0:
+        return " Klidový tep je pod tvým normálem."
+    return ""
+
+
+def _red_sentence(previous_recovery: int | None, flags: list[str]) -> str:
+    """The score compares a night with the usual spread of the nights before, so about one
+    day in seven is red in an unchanged life, two in a row one in fifty (docs/scores.md)."""
+    if recovery_zone(previous_recovery) == "red" or "illness" in flags:
+        return (
+            "Už druhý den jsi výrazně pod svým normálem, to samo od sebe bývá málokdy. "
+            "Zvol klidový režim nebo lehkou regeneraci."
+        )
+    return (
+        "Dnes jsi pod svým normálem. Jeden takový den přijde zhruba jednou týdně i bez "
+        "příčiny, řiď se hlavně tím, jak se cítíš."
+    )
 
 
 def query_recovery(conn: Connection, date_str: str | None = None, days: int = 30) -> dict[str, Any]:
@@ -206,14 +235,11 @@ def query_recovery(conn: Connection, date_str: str | None = None, days: int = 30
     # Czech summary text matching zone
     summary: str
     if zone == "green":
-        summary = "Tělo je připravené na zátěž. HRV je nad tvým normálem a klidový tep pod ním."
+        summary = "Tělo je připravené na zátěž." + _vitals_sentence(components or [])
     elif zone == "yellow":
         summary = "Běžný stav organismu. Můžeš udržovat obvyklou tréninkovou zátěž."
     elif zone == "red":
-        summary = (
-            "Organismus vykazuje známky přetížení nebo únavy. "
-            "Doporučujeme klidový režim nebo lehkou regeneraci."
-        )
+        summary = _red_sentence(hist["previous_recovery"], flags)
     else:
         summary = "Recovery se počítá po synchronizaci noci a alespoň 7 dnech měření."
 
@@ -238,7 +264,7 @@ def query_recovery(conn: Connection, date_str: str | None = None, days: int = 30
         "sleep_series": hist["sleep_series"],
         "breathing_series": hist["breathing_series"],
         "skin_temp_series": hist["skin_temp_series"],
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }
 
 
@@ -294,5 +320,5 @@ def query_night(conn: Connection, date_str: str | None = None, days: int = 30) -
             "band": hist["latest_skin_temp_band"],
             "series": hist["skin_temp_series"],
         },
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }

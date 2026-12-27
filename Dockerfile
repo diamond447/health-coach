@@ -1,13 +1,14 @@
-# syntax=docker/dockerfile:1
-FROM node:24-alpine AS web-build
+# Images are pinned by digest: a build deploys on its own, so a new base image has to come
+# in a pull request (Dependabot), not with the next unrelated change.
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS web-build
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM python:3.12-slim-bookworm AS build
-COPY --from=ghcr.io/astral-sh/uv:0.9 /uv /usr/local/bin/uv
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS build
+COPY --from=ghcr.io/astral-sh/uv:0.9@sha256:538e0b39736e7feae937a65983e49d2ab75e1559d35041f9878b7b7e51de91e4 /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
@@ -21,7 +22,7 @@ COPY src ./src
 COPY --from=web-build /app/src/health_coach/web/static ./src/health_coach/web/static
 RUN /app/.venv/bin/python -m compileall -q --invalidation-mode unchecked-hash src
 
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 RUN useradd --system --uid 10001 --home /app app \
     && printf '#!/bin/sh\nexec python -m health_coach "$@"\n' > /usr/local/bin/health-coach \
     && chmod 755 /usr/local/bin/health-coach

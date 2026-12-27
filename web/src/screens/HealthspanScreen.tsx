@@ -1,5 +1,3 @@
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { Skeleton } from "../components/Skeleton";
@@ -7,34 +5,15 @@ import {
   formatDecimal,
   formatFactorEffect,
   formatFactorValue,
-  formatPace,
+  formatQuarterChange,
 } from "../helpers";
 import { HealthspanResponse } from "../types";
+import { useApiData } from "../useApiData";
 
-interface HealthspanScreenProps {
-  date?: string;
-}
-
-export function HealthspanScreen({ date }: HealthspanScreenProps) {
-  const [data, setData] = useState<HealthspanResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const loadData = async (isRef = false) => {
-    if (isRef) setRefreshing(true);
-    else setLoading(true);
-
-    const res = await apiFetch<HealthspanResponse>("/api/healthspan?weeks=26");
-    if (res.data) {
-      setData(res.data);
-    }
-    setLoading(false);
-    setRefreshing(false);
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [date]);
+export function HealthspanScreen() {
+  const { data, loading, refreshing, refresh } = useApiData<HealthspanResponse>(
+    "/api/healthspan?weeks=26"
+  );
 
   const latest = data?.latest;
 
@@ -60,7 +39,7 @@ export function HealthspanScreen({ date }: HealthspanScreenProps) {
     ageSubtitle = "oproti skutečnému věku (kouč zatím nezná tvůj rok narození)";
   }
 
-  const paceFormatted = formatPace(latest?.pace);
+  const changeFormatted = formatQuarterChange(latest?.change);
   const factorsWithDataCount = latest?.factors_with_data ?? 0;
   const totalFactorsCount = latest?.factors?.length ?? 9;
 
@@ -71,7 +50,7 @@ export function HealthspanScreen({ date }: HealthspanScreenProps) {
         backHref="/trendy"
         backLabel="Zpět na Trendy"
         asOf={data?.as_of}
-        onRefresh={() => loadData(true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 
@@ -144,10 +123,10 @@ export function HealthspanScreen({ date }: HealthspanScreenProps) {
                     color: "#7DB8FF",
                   }}
                 >
-                  {paceFormatted}
+                  {changeFormatted}
                 </div>
                 <div style={{ fontSize: "12px", color: "#9BA3AF" }}>
-                  tempo stárnutí
+                  za čtvrt roku
                 </div>
               </div>
               <div
@@ -195,10 +174,9 @@ export function HealthspanScreen({ date }: HealthspanScreenProps) {
               </div>
             </div>
 
-            {latest.factors.map((f) => {
+            {latest.factors.filter((f) => !f.counted_in).map((f) => {
               const eff = formatFactorEffect(f.has_data ? f.years : null);
-              const valStr = formatFactorValue(f.key, f.has_data ? f.value : null, f.unit);
-              const goalStr = f.has_data ? f.goal : (f.key === "vo2max" ? "—" : f.goal);
+              const together = [f, ...latest.factors.filter((o) => o.counted_in === f.key)];
 
               return (
                 <div
@@ -216,13 +194,27 @@ export function HealthspanScreen({ date }: HealthspanScreenProps) {
                     style={{
                       display: "flex",
                       flexDirection: "column",
-                      gap: "2px",
+                      gap: "8px",
+                      padding: "6px 0",
                     }}
                   >
-                    <span style={{ fontSize: "14px" }}>{f.name}</span>
-                    <span style={{ fontSize: "12px", color: "#9BA3AF" }}>
-                      {valStr} · cíl {goalStr}
-                    </span>
+                    {together.map((p) => (
+                      <div
+                        key={p.key}
+                        style={{ display: "flex", flexDirection: "column", gap: "2px" }}
+                      >
+                        <span style={{ fontSize: "14px" }}>{p.name}</span>
+                        <span style={{ fontSize: "12px", color: "#9BA3AF" }}>
+                          {formatFactorValue(p.key, p.has_data ? p.value : null, p.unit)} · cíl{" "}
+                          {!p.has_data && p.key === "vo2max" ? "—" : p.goal}
+                        </span>
+                      </div>
+                    ))}
+                    {together.length > 1 && (
+                      <span style={{ fontSize: "12px", color: "#9BA3AF" }}>
+                        Počítá se dohromady, minuta v zónách 4–5 za dvě.
+                      </span>
+                    )}
                   </div>
                   <span
                     style={{
@@ -249,8 +241,11 @@ export function HealthspanScreen({ date }: HealthspanScreenProps) {
             }}
           >
             Přepočítává se jednou týdně. Je to odhad podle zveřejněných studií, ne
-            lékařské měření. VO2max se začne počítat, až hodinky pošlou první hodnotu
-            (po prvních bězích).
+            lékařské měření.
+            {latest.factors.some((f) => f.key === "vo2max" && !f.has_data) &&
+              (latest.factors.some((f) => f.key === "vo2max" && f.value !== null)
+                ? " VO2max se začne počítat, až kouči řekneš rok narození a pohlaví: srovnává se s vrstevníky."
+                : " VO2max se začne počítat, až hodinky pošlou první hodnotu (po prvních bězích).")}
           </div>
         </>
       )}

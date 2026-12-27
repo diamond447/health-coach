@@ -1,4 +1,4 @@
-import { addDays, formatDateCzech, formatTime, isToday } from "../helpers";
+import { addDays, formatDateCzech, formatSyncTime, isToday } from "../helpers";
 
 interface HeaderProps {
   title?: string;
@@ -11,6 +11,9 @@ interface HeaderProps {
   isRefreshing?: boolean;
 }
 
+/** Keeps "25. 12." on one line of a wrapped title. */
+const unbroken = (title = "") => title.replace(/(\d\.) (?=\d)/g, "$1\u00a0");
+
 export function Header({
   title,
   date,
@@ -21,7 +24,10 @@ export function Header({
   onRefresh,
   isRefreshing,
 }: HeaderProps) {
-  const syncTime = asOf ? formatTime(asOf) : null;
+  const syncTime = asOf ? formatSyncTime(asOf) : null;
+  // The watch normally syncs many times a day.
+  const stale = asOf ? Date.now() - new Date(asOf).getTime() > 24 * 3_600_000 : false;
+  const syncColor = stale ? "#FFB15C" : "#9BA3AF";
   const isCurrentDayToday = date ? isToday(date) : true;
 
   if (backHref) {
@@ -67,9 +73,9 @@ export function Header({
             </svg>
           </a>
           <div style={{ display: "flex", flexDirection: "column" }}>
-            <h1 style={{ fontSize: "17px", fontWeight: 700, margin: 0, color: "#F2F4F7" }}>{title}</h1>
+            <h1 style={{ fontSize: "17px", fontWeight: 700, margin: 0, color: "#F2F4F7" }}>{unbroken(title)}</h1>
             {syncTime && (
-              <span style={{ fontSize: "12px", color: "#9BA3AF" }}>Synchronizováno v {syncTime}</span>
+              <span style={{ fontSize: "12px", color: syncColor }}>Hodinky: {syncTime}</span>
             )}
           </div>
         </div>
@@ -128,65 +134,22 @@ export function Header({
         gap: "8px",
       }}
     >
-      <button
-        type="button"
-        onClick={() => date && onDateChange?.(addDays(date, -1))}
-        aria-label="Předchozí den"
-        style={{
-          width: "44px",
-          height: "44px",
-          borderRadius: "22px",
-          border: "none",
-          background: "#16191E",
-          color: "#F2F4F7",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          cursor: "pointer",
-          flexShrink: 0,
-        }}
-      >
-        <svg
-          width="20"
-          height="20"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M15 18l-6-6 6-6" />
-        </svg>
-      </button>
-
-      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "2px" }}>
-        <h1 style={{ fontSize: "17px", fontWeight: 700, margin: 0, textAlign: "center", color: "#F2F4F7" }}>
-          {headerTitle}
-        </h1>
-        <span style={{ fontSize: "12px", color: "#9BA3AF" }}>
-          {syncTime ? `Synchronizováno v ${syncTime}` : "Synchronizováno"}
-        </span>
-      </div>
-
-      <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+      {date && onDateChange ? (
         <button
           type="button"
-          onClick={() => date && onDateChange?.(addDays(date, 1))}
-          disabled={isCurrentDayToday}
-          aria-label="Další den"
+          onClick={() => onDateChange(addDays(date, -1))}
+          aria-label="Předchozí den"
           style={{
             width: "44px",
             height: "44px",
             borderRadius: "22px",
             border: "none",
             background: "#16191E",
-            color: isCurrentDayToday ? "#5C636D" : "#F2F4F7",
+            color: "#F2F4F7",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            cursor: isCurrentDayToday ? "default" : "pointer",
+            cursor: "pointer",
             flexShrink: 0,
           }}
         >
@@ -201,9 +164,58 @@ export function Header({
             stroke-linejoin="round"
             aria-hidden="true"
           >
-            <path d="M9 18l6-6-6-6" />
+            <path d="M15 18l-6-6 6-6" />
           </svg>
         </button>
+      ) : (
+        <div style={{ width: "44px" }} />
+      )}
+
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "2px" }}>
+        <h1 style={{ fontSize: "17px", fontWeight: 700, margin: 0, textAlign: "center", color: "#F2F4F7" }}>
+          {unbroken(headerTitle)}
+        </h1>
+        <span style={{ fontSize: "12px", color: syncColor }}>
+          {syncTime && `Hodinky: ${syncTime}`}
+        </span>
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+        {date && onDateChange && (
+          <button
+            type="button"
+            onClick={() => onDateChange(addDays(date, 1))}
+            disabled={isCurrentDayToday}
+            aria-label="Další den"
+            style={{
+              width: "44px",
+              height: "44px",
+              borderRadius: "22px",
+              border: "none",
+              background: "#16191E",
+              color: isCurrentDayToday ? "#5C636D" : "#F2F4F7",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              cursor: isCurrentDayToday ? "default" : "pointer",
+              flexShrink: 0,
+            }}
+          >
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M9 18l6-6-6-6" />
+            </svg>
+          </button>
+        )}
 
         {onRefresh && (
           <button

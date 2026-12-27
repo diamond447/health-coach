@@ -32,7 +32,11 @@ from starlette.routing import Route
 from health_coach import __version__
 from health_coach.config import Settings, get_settings
 from health_coach.db.engine import Role, get_engine
-from health_coach.journal import BEHAVIOR_RE, WEB_LOG_WINDOW_DAYS
+from health_coach.journal import (
+    BEHAVIOR_RE,
+    WEB_LOG_WINDOW_DAYS,
+    drop_contradicted_nothing,
+)
 from health_coach.mcp_server.common import jsonable, today
 from health_coach.web import queries
 
@@ -484,6 +488,7 @@ async def api_journal_entries(request: Request) -> Response:
                     ),
                     {"d": entry_date, "b": behavior, "amt": amount, "note": note},
                 )
+                drop_contradicted_nothing(conn, entry_date)
             with get_engine(Role.ro).connect() as conn:
                 return queries.query_journal(
                     conn,
@@ -560,6 +565,21 @@ def healthz(request: Request) -> Response:
     return JSONResponse({"status": "ok", "version": __version__})
 
 
+# The worker computes scores every 30 minutes; two missed runs can be a restart.
+WORKER_STALE_AFTER = dt.timedelta(minutes=90)
+
+
+def healthz_worker(request: Request) -> Response:
+    """Whether the worker still runs jobs, for a monitor outside: every other alert is sent
+    by the worker itself, so a dead one is silent. A failed job counts as a run; the worker
+    reports those."""
+    with get_engine(Role.ro).connect() as conn:
+        last = conn.execute(text("SELECT max(last_attempt_at) FROM sync_state")).scalar()
+    if last is None or dt.datetime.now(dt.UTC) - last > WORKER_STALE_AFTER:
+        return JSONResponse({"status": "stale"}, status_code=503)
+    return JSONResponse({"status": "ok"})
+
+
 # -----------------------------------------------------------------------------
 # Static and SPA Fallback Handler
 # -----------------------------------------------------------------------------
@@ -603,6 +623,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
 
     routes = [
         Route("/healthz", healthz, methods=["GET"]),
+        Route("/healthz/worker", healthz_worker, methods=["GET"]),
         Route("/api/day", api_day, methods=["GET"]),
         Route("/api/recovery", api_recovery, methods=["GET"]),
         Route("/api/activity", api_activity, methods=["GET"]),

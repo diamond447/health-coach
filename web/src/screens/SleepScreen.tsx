@@ -1,12 +1,11 @@
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { RingDial } from "../components/RingDial";
 import { Skeleton } from "../components/Skeleton";
 import { TimeChart } from "../components/TimeChart";
-import { formatDateCzech, formatDecimal, formatDuration, formatDurationShort, formatTime, sleepColor } from "../helpers";
+import { formatDateCzech, formatDecimal, formatDuration, formatDurationShort, formatTime, hours, isToday, sleepColor } from "../helpers";
 import { SleepResponse, SleepStage } from "../types";
+import { useApiData } from "../useApiData";
 
 interface SleepScreenProps {
   date: string;
@@ -14,25 +13,9 @@ interface SleepScreenProps {
 }
 
 export function SleepScreen({ date, onDateChange }: SleepScreenProps) {
-  const [data, setData] = useState<SleepResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const loadData = async (isRef = false) => {
-    if (isRef) setRefreshing(true);
-    else setLoading(true);
-
-    const res = await apiFetch<SleepResponse>(`/api/sleep?date=${encodeURIComponent(date)}`);
-    if (res.data) {
-      setData(res.data);
-    }
-    setLoading(false);
-    setRefreshing(false);
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [date]);
+  const { data, loading, refreshing, refresh } = useApiData<SleepResponse>(
+    `/api/sleep?date=${encodeURIComponent(date)}`
+  );
 
   const dateFormatted = formatDateCzech(date);
 
@@ -90,11 +73,11 @@ export function SleepScreen({ date, onDateChange }: SleepScreenProps) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
       <Header
-        title={`Spánek · noc na ${dateFormatted}`}
+        title={`Noc na ${dateFormatted}`}
         date={date}
         onDateChange={onDateChange}
         asOf={data?.as_of}
-        onRefresh={() => loadData(true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 
@@ -150,7 +133,7 @@ export function SleepScreen({ date, onDateChange }: SleepScreenProps) {
               }}
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-                <div style={{ fontSize: "15px", fontWeight: 700 }}>Plán na dnešní noc</div>
+                <div style={{ fontSize: "15px", fontWeight: 700 }}>{isToday(date) ? "Plán na dnešní noc" : "Plán na další noc"}</div>
                 <div style={{ fontSize: "12px", color: "#C4BEFF" }}>
                   připomínka v {reminderTime}
                 </div>
@@ -447,31 +430,28 @@ export function SleepScreen({ date, onDateChange }: SleepScreenProps) {
               <TimeChart
                 points={data.week.map((n) => ({
                   date: n.date,
-                  values: [n.actual_min, n.need_min],
+                  values: [hours(n.actual_min), hours(n.need_min)], // the axis gets whole hours
                 }))}
                 series={[
                   {
                     label: "Spánek",
                     color: "#9C8CFF",
-                    unit: "min",
-                    format: formatDurationShort,
+                    unit: "h",
+                    format: (h) => formatDurationShort(h * 60),
                     kind: "bar",
                   },
                   {
                     label: "Potřeba",
                     color: "#FFB15C",
-                    unit: "min",
-                    format: formatDurationShort,
+                    unit: "h",
+                    format: (h) => formatDurationShort(h * 60),
                     kind: "dots",
                   },
                 ]}
                 height={120}
                 yAxis={true}
                 xAxis={true}
-                tickFormat={(min) => {
-                  const h = min / 60;
-                  return `${h % 1 === 0 ? h : formatDecimal(h, 1)} h`;
-                }}
+                tickFormat={(h) => `${h % 1 === 0 ? h : formatDecimal(h, 1)} h`}
                 ariaLabel="Graf spánku za 30 nocí"
               />
             </div>

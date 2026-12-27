@@ -23,9 +23,12 @@ def run_job(
     """Run `job`; on failure record it in sync_state and alert on the third failure in a row
     (or on the first one for exceptions in `alert_now`, such as a revoked grant).
 
-    The job marks its own success (inside its write transaction)."""
+    Ingest jobs mark their own success (inside their write transaction). For all jobs, a
+    run that worked ends the row of failures here, so the next one counts from zero."""
     try:
         job()
+        with get_engine(Role.ingest).begin() as conn:
+            state.clear_failures(conn, source, data_type)
     except Exception as exc:
         log.exception("%s/%s sync failed", source, data_type)
         with get_engine(Role.ingest).begin() as conn:

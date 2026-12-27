@@ -80,9 +80,7 @@ async def test_tools_are_listed_with_annotations() -> None:
         "get_schema",
         "get_data_coverage",
         "query_sql",
-        "get_daily_overview",
         "get_weekly_summary",
-        "get_weight_trend",
         "get_scores",
     }
     assert read_tools <= set(tools)
@@ -148,6 +146,43 @@ async def test_calls_are_audited(owner: Engine) -> None:
     assert rows[1].error and "rejected" in rows[1].error
 
 
+async def test_the_audit_does_not_keep_what_was_written(owner: Engine) -> None:
+    await call(
+        "write_coach_log",
+        {"kind": "observation", "title": "Knee", "body": "knee hurts since Monday"},
+    )
+    await call(
+        "log_meal",
+        {
+            "meal": "lunch",
+            "items": [
+                {
+                    "description": "svíčková",
+                    "kcal": 700,
+                    "protein_g": 40,
+                    "carbs_g": 60,
+                    "fat_g": 30,
+                }
+            ],
+        },
+    )
+    with owner.connect() as conn:
+        kept = (
+            conn.execute(
+                text(
+                    "SELECT coalesce(args::text, '') || coalesce(error, '') "
+                    "FROM mcp_audit WHERE tool <> 'query_sql'"
+                )
+            )
+            .scalars()
+            .all()
+        )
+        args = conn.execute(text("SELECT args FROM mcp_audit WHERE tool = 'log_meal'")).scalar_one()
+    assert len(kept) == 2
+    assert not any(word in row for row in kept for word in ("knee", "svíčková", "700"))
+    assert args["items"] == "1 items"
+
+
 async def test_get_schema(owner: Engine) -> None:
     overview = await call("get_schema")
     names = {r["name"] for r in overview["relations"]}
@@ -186,19 +221,23 @@ async def test_heart_rate_coverage_uses_local_days(owner: Engine) -> None:
     assert by_type["heart_rate"][1:] == [old.isoformat(), day.isoformat(), 2]
 
 
-async def test_daily_overview_and_range_cap(owner: Engine) -> None:
+async def test_views_that_replaced_tools(owner: Engine) -> None:
+    """get_daily_overview, get_weight_trend and search_exercises were one plain SELECT each."""
     _seed(owner)
-    res = await call("get_daily_overview")
-    assert len(res["rows"]) == 7
-    msg = await call_error("get_daily_overview", {"start": "2020-01-01", "end": "2026-01-01"})
+    for relation, rows in (("v_daily", 7), ("v_weight_trend", 14), ("exercises", 0)):
+        examples = (await call("get_schema", {"table": relation}))["examples"]
+        res = await call("query_sql", {"sql": examples[-1]})
+        assert len(res["rows"]) == rows, relation
+
+
+async def test_range_is_capped(owner: Engine) -> None:
+    msg = await call_error("get_scores", {"start": "2020-01-01", "end": "2026-01-01"})
     assert "capped" in msg
 
 
-async def test_weight_trend(owner: Engine) -> None:
-    _seed(owner)
-    res = await call("get_weight_trend", {"days": 14})
-    assert len(res["rows"]) == 14
-    assert res["current"]["target_band_kg"] == [0.2, 0.35]
+async def test_optional_arguments_still_take_null(owner: Engine) -> None:
+    # The advertised schema no longer mentions it.
+    assert (await call("get_scores", {"start": None, "end": None}))["rows"] == []
 
 
 async def test_weekly_summary(owner: Engine) -> None:

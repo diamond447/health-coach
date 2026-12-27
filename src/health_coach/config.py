@@ -57,7 +57,7 @@ class Settings(BaseSettings):
 
     # openGym instance (HC_OPENGYM_URL, HC_OPENGYM_VERSION).
     opengym_url: str | None = None
-    opengym_version: str = "1.4.1"
+    opengym_version: str = "1.4.5"
 
     # Remote access (docs/adr/0001): Authentik issues the tokens, this server checks them.
     # Public URL of the MCP endpoint exactly as entered in Claude, e.g.

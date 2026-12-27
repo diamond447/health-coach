@@ -9,8 +9,10 @@ import pytest
 from mcp import Client
 from sqlalchemy import Engine, text
 
+from health_coach.analytics.healthspan import HealthspanResult
 from health_coach.config import Settings
 from health_coach.db.engine import Role, get_engine
+from health_coach.healthspan import quarter_change
 from health_coach.jobs.healthspan import (
     compute_healthspan_for_week,
     refresh_healthspan,
@@ -120,7 +122,7 @@ def test_compute_healthspan_persists_to_db(owner: Engine) -> None:
     with engine.connect() as conn:
         row = conn.execute(
             text(
-                "SELECT week_start, delta_years, pace, factors_with_data, age, algo_version "
+                "SELECT week_start, delta_years, factors_with_data, age, algo_version "
                 "FROM healthspan_weekly WHERE week_start = :w"
             ),
             {"w": week_start},
@@ -129,66 +131,89 @@ def test_compute_healthspan_persists_to_db(owner: Engine) -> None:
         assert float(row.delta_years) == res.delta_years
         assert row.factors_with_data == 9
         assert row.age == 42
-        assert row.algo_version == 2
+        assert row.algo_version == 4
 
 
-def test_refresh_healthspan_backfill_and_pace(owner: Engine) -> None:
+def _delete_before(conn: Any, first_data: dt.date) -> None:
+    for table in (
+        "daily_vitals",
+        "daily_activity",
+        "daily_scores",
+        "body_metrics",
+        "strength_sessions",
+    ):
+        conn.execute(text(f"DELETE FROM {table} WHERE local_date < :d"), {"d": first_data})
+
+
+def _factor(res: HealthspanResult, key: str) -> float | None:
+    return next(f.value for f in res.factors if f.key == key)
+
+
+def test_constant_lifestyle_shows_no_change(owner: Engine) -> None:
+    """Weeks before the first sync store no delta and are not compared with."""
     engine = get_engine(Role.owner)
-    week_start = dt.date(2026, 10, 19)
     settings = Settings(birth_year=1984, sex="male", timezone="Europe/Prague")
+    this_week = _monday(dt.datetime.now(PRAGUE).date())
 
     with engine.begin() as conn:
-        _seed_synthetic_healthspan_data(conn, week_start)
+        _seed_synthetic_healthspan_data(conn, this_week)
+        _delete_before(conn, this_week - dt.timedelta(weeks=18))
 
-    # Backfill 12 weeks
-    count = refresh_healthspan(engine, weeks_back=12, settings=settings)
-    assert count == 12
-
-    # Verify that later weeks now have pace computed (since >= 8 weeks are available)
-    with engine.connect() as conn:
-        rows = conn.execute(
-            text("SELECT week_start, delta_years, pace FROM healthspan_weekly ORDER BY week_start")
-        ).all()
-        assert len(rows) == 12
-        # Early weeks will have pace=None, but by week 8+ pace should be a valid number
-        latest_row = rows[-1]
-        assert latest_row.pace is not None
-        assert 0.5 <= float(latest_row.pace) <= 1.5
-
-
-def test_backfill_before_first_data_does_not_fake_pace(owner: Engine) -> None:
-    """Weeks before the first sync store no delta, and pace ignores them."""
-    engine = get_engine(Role.owner)
-    week_start = dt.date(2026, 10, 19)
-    first_data = week_start - dt.timedelta(weeks=14)
-    settings = Settings(birth_year=1984, sex="male", timezone="Europe/Prague")
-
-    with engine.begin() as conn:
-        _seed_synthetic_healthspan_data(conn, week_start)
-        for table in (
-            "daily_vitals",
-            "daily_activity",
-            "daily_scores",
-            "body_metrics",
-            "strength_sessions",
-        ):
-            conn.execute(text(f"DELETE FROM {table} WHERE local_date < :d"), {"d": first_data})
-
-    refresh_healthspan(engine, weeks_back=26, settings=settings)
+    assert refresh_healthspan(engine, weeks_back=26, settings=settings) == 26
 
     with engine.connect() as conn:
         rows = conn.execute(
             text(
-                "SELECT week_start, delta_years, pace, factors_with_data "
+                "SELECT week_start, delta_years, factors_with_data "
                 "FROM healthspan_weekly ORDER BY week_start"
             )
         ).all()
-    empty = [r for r in rows if r.factors_with_data == 0]
-    assert empty and all(r.delta_years is None and r.pace is None for r in empty)
-    # The synthetic lifestyle is constant, so the pace must be 1.0, not the 1.5 clamp
-    # that the jump from the empty weeks used to produce.
-    assert rows[-1].pace is not None
-    assert float(rows[-1].pace) == 1.0
+        assert [r.week_start for r in rows][-1] == this_week
+        empty = [r for r in rows if r.factors_with_data == 0]
+        assert empty and all(r.delta_years is None for r in empty)
+        change = quarter_change(conn, this_week)
+        assert quarter_change(conn, this_week - dt.timedelta(weeks=10)) is None
+    assert change is not None
+    assert not change["clear"]
+
+
+def _monday(d: dt.date) -> dt.date:
+    return d - dt.timedelta(days=d.weekday())
+
+
+def test_unfinished_week_and_days_without_the_band(owner: Engine) -> None:
+    """Weekly minutes and hours come from measured days, not from calendar weeks."""
+    engine = get_engine(Role.owner)
+    settings = Settings(birth_year=1984, sex="male", timezone="Europe/Prague")
+    today = dt.datetime.now(PRAGUE).date()
+    this_week = _monday(today)
+
+    with engine.begin() as conn:
+        _seed_synthetic_healthspan_data(conn, this_week)
+        # Five weeks of data; the days from today on have barely begun.
+        _delete_before(conn, this_week - dt.timedelta(weeks=5))
+        conn.execute(
+            text("UPDATE daily_activity SET steps = 0 WHERE local_date >= :d"), {"d": today}
+        )
+        conn.execute(text("DELETE FROM daily_scores WHERE local_date >= :d"), {"d": today})
+        conn.execute(text("DELETE FROM strength_sessions WHERE local_date >= :d"), {"d": today})
+        # One week without the band: rows exist, zone minutes do not.
+        conn.execute(
+            text("UPDATE daily_scores SET zone_minutes = NULL WHERE local_date BETWEEN :a AND :b"),
+            {
+                "a": this_week - dt.timedelta(weeks=3),
+                "b": this_week - dt.timedelta(weeks=3) + dt.timedelta(days=6),
+            },
+        )
+        res = compute_healthspan_for_week(conn, this_week, settings)
+
+    assert _factor(res, "moderate_activity") == 7 * 45
+    assert _factor(res, "vigorous_activity") == 7 * 5
+    assert _factor(res, "steps") == 9000
+    strength = _factor(res, "strength_training")
+    assert strength is not None
+    # Three one-hour sessions a week; the days of this week shift it a little.
+    assert 2.7 <= strength <= 3.3
 
 
 async def test_mcp_get_healthspan_tool(owner: Engine) -> None:
@@ -203,6 +228,7 @@ async def test_mcp_get_healthspan_tool(owner: Engine) -> None:
     res = await call("get_healthspan", {"weeks": 4})
     assert "latest" in res
     assert "history" in res
+    assert all("factors" not in week for week in res["history"])
     assert "disclaimer" in res
     assert "estimate" in res["disclaimer"].lower()
 

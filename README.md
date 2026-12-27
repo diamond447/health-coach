@@ -28,11 +28,11 @@ and coach you from it.
   [How they work](docs/scores.md)
 - **Stats app**: installable PWA with scrubbable charts, a calendar, weekly and monthly
   reports, a habit journal and its effect on recovery. Hand-written SVG charts, no chart library.
-- **AI coach over MCP**: 40+ tools for analytics, read-only SQL, meal logging, goals and
-  a coach log, plus a weekly review prompt. [Tool list](docs/mcp-tools.md)
+- **AI coach over MCP**: 30+ tools for analytics, read-only SQL, meal logging, goals and
+  a coach log, plus weekly review and morning plan prompts. [Tool list](docs/mcp-tools.md)
 - **Training planner**: a multi-user MCP server that plans sessions and weekly
   schedules straight into openGym. [Fit server](docs/fit.md)
-- **Healthspan**: estimated biological age and pace of aging from sleep, activity and
+- **Healthspan**: estimated biological age from sleep, activity and
   resting HR. [Method](docs/healthspan.md)
 - **Self-hosted**: Docker Compose, OAuth 2.1 through your own OIDC provider,
   least-privilege database roles. Your history lives in your own Postgres.
@@ -111,10 +111,10 @@ assistant. The full walkthrough is in [docs/setup.md](docs/setup.md), every sett
 | [Daily scores](docs/scores.md) | Recovery, strain and sleep math |
 | [Stats app](docs/web.md) | Screens, API, forward auth, iPhone install |
 | [Journal](docs/journal.md) | Tracked habits and their effect on recovery |
-| [Healthspan](docs/healthspan.md) | Biological age and pace of aging |
+| [Healthspan](docs/healthspan.md) | Biological age and what moves it |
 | [Data sources](docs/google-health.md) | Google Health API, [openGym](docs/opengym.md), [nutrition](docs/nutrition.md) |
 | [Fit server](docs/fit.md) | Multi-user training connector |
-| [Operations](docs/backup-restore.md) | Backups, [weekly review](docs/weekly-review.md), [Grafana](grafana/README.md) |
+| [Operations](docs/backup-restore.md) | Backups, CSV export, [weekly review](docs/weekly-review.md), [Grafana](grafana/README.md) |
 
 ## Development
 

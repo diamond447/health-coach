@@ -56,6 +56,11 @@ export function formatDurationShort(minutes: number | null | undefined): string 
   return `${h} h ${m.toString().padStart(2, "0")}`;
 }
 
+/** Minutes as hours, for a chart whose axis is in hours. */
+export function hours(minutes: number | null): number | null {
+  return minutes === null ? null : minutes / 60;
+}
+
 export function getTodayString(): string {
   const now = new Date();
   const y = now.getFullYear();
@@ -89,6 +94,17 @@ export function formatDateCzech(dateStr: string): string {
   const d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
   const weekday = CZECH_DAY_NAMES[(d.getDay() + 6) % 7];
   return `${weekday} ${d.getDate()}. ${d.getMonth() + 1}.`;
+}
+
+/**
+ * "v 08:44" today, "včera v 08:44" or "22. 12. v 08:44" before that.
+ */
+export function formatSyncTime(iso: string, now: Date = new Date()): string {
+  const d = new Date(iso);
+  const midnight = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const daysAgo = Math.round((midnight(now) - midnight(d)) / 86_400_000);
+  const day = daysAgo <= 0 ? "" : daysAgo === 1 ? "včera " : `${d.getDate()}. ${d.getMonth() + 1}. `;
+  return `${day}v ${formatTime(iso)}`;
 }
 
 /**
@@ -232,11 +248,14 @@ export function foodColor(): string {
 }
 
 /**
- * Format pace of aging multiplier, e.g. 0.82 -> "0,8×".
+ * Change of the biological age over a quarter: "−1,2 roku", or "bez jasné změny" when it is
+ * small enough to be noise.
  */
-export function formatPace(pace: number | null | undefined): string {
-  if (pace === null || pace === undefined || isNaN(pace)) return "—";
-  return `${formatDecimal(pace, 1)}×`;
+export function formatQuarterChange(
+  change: { years: number; clear: boolean } | null | undefined
+): string {
+  if (!change) return "—";
+  return change.clear ? `${formatDecimal(change.years, 1, true)} roku` : "bez jasné změny";
 }
 
 /**
@@ -304,6 +323,21 @@ export function formatPoints(points: number): { text: string; color: string } {
   if (points > 0) return { text: `+${points}`, color: "#5FE39E" };
   if (points < 0) return { text: `−${Math.abs(points)}`, color: "#FFB15C" };
   return { text: "0", color: "#9BA3AF" };
+}
+
+/**
+ * Value of a goal in the unit of its metric, e.g. 81.4 -> "81,4 kg"; without a unit for a
+ * goal with a metric the app does not know.
+ */
+export function formatGoalValue(metric: string, val: number | null | undefined): string {
+  if (val === null || val === undefined) return "–";
+  if (metric === "sleep_min") return formatDuration(Math.round(val));
+  if (metric === "steps") return `${formatNumber(val)} kroků`;
+  const unit = metric.startsWith("e1rm:")
+    ? "kg"
+    : { weight_kg: "kg", body_fat_pct: "%", resting_hr: "bpm", hrv_rmssd_ms: "ms" }[metric];
+  const number = formatDecimal(val, val % 1 === 0 ? 0 : 1);
+  return unit ? `${number} ${unit}` : number;
 }
 
 /**

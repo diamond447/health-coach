@@ -10,6 +10,7 @@ from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
 
 from health_coach.db.engine import Role, get_engine
+from health_coach.jobs.scheduler import scores_history
 from health_coach.jobs.scores import compute_scores, refresh_scores
 from health_coach.mcp_server.common import today
 from health_coach.mcp_server.server import create_server
@@ -139,7 +140,7 @@ async def test_compute_scores_and_mcp_tools(owner: Engine) -> None:
     assert row.sleep_performance is not None
     assert row.planned_bedtime is not None
     assert row.planned_wake is not None
-    assert row.algo_version == 2
+    assert row.algo_version == 3
 
     # Test MCP tool get_scores: one row per day, details for a single day
     scores_res = await call("get_scores", {"start": day.isoformat(), "end": day.isoformat()})
@@ -281,6 +282,113 @@ def test_compute_scores_missing_data_stores_nulls(owner: Engine) -> None:
 
     # Recovery is None since both HRV and resting HR are missing
     assert row.recovery is None
+
+
+def test_debt_of_steady_short_nights_does_not_feed_itself(owner: Engine) -> None:
+    """14 nights of 460 min and one of 450 against a base of 480 leave a debt of 20 min."""
+    t = today()
+    with owner.begin() as conn:
+        _seed_synthetic_data(conn, t)
+    refresh_scores(get_engine(Role.ingest), days_back=28)
+
+    with get_engine(Role.ro).connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT sleep_debt_min, sleep_need_min, planned_bedtime, planned_wake, inputs "
+                "FROM daily_scores WHERE local_date = :d"
+            ),
+            {"d": t},
+        ).one()
+    assert row.sleep_debt_min == 20
+    # Tonight's need counts last night in, so it is not the need of the night that ended.
+    assert row.inputs["need_tonight_min"] != row.sleep_need_min
+    in_bed = (row.planned_wake - row.planned_bedtime).total_seconds() / 60
+    assert row.inputs["need_tonight_min"] == pytest.approx(in_bed * 0.95, abs=2)
+
+
+def test_plan_survives_midnight(owner: Engine) -> None:
+    """The reminder for a bedtime after midnight reads yesterday's row, which the first
+    refresh of the new day computes again."""
+    t = today()
+    yesterday = t - dt.timedelta(days=1)
+    with owner.begin() as conn:
+        _seed_synthetic_data(conn, t)
+    refresh_scores(get_engine(Role.ingest), days_back=2)
+
+    with get_engine(Role.ro).connect() as conn:
+        plans = {
+            r.local_date: r
+            for r in conn.execute(
+                text("SELECT local_date, planned_bedtime, inputs FROM daily_scores")
+            )
+        }
+    assert plans[yesterday].planned_bedtime.astimezone(PRAGUE).date() == yesterday
+    assert plans[yesterday].inputs["need_tonight_min"] is not None
+    assert plans[yesterday - dt.timedelta(days=1)].planned_bedtime is None
+
+
+def test_nightly_run_reaches_late_edits_and_a_new_max_heart_rate(owner: Engine) -> None:
+    """A fresh week next to three weeks of old strain would move the 7/28 load ratio."""
+    day = today() - dt.timedelta(days=20)
+    with owner.begin() as conn:
+        _seed_synthetic_data(conn, day)
+    engine = get_engine(Role.ingest)
+    compute_scores(engine, day)
+
+    def strain() -> float:
+        with get_engine(Role.ro).connect() as conn:
+            return float(
+                conn.execute(
+                    text("SELECT strain FROM daily_scores WHERE local_date = :d"), {"d": day}
+                ).scalar_one()
+            )
+
+    before = strain()
+    with owner.begin() as conn:
+        conn.execute(text("INSERT INTO app_settings (key, value) VALUES ('hr_max', '165')"))
+    scores_history()
+    assert strain() > before
+
+
+def test_gym_day_without_the_band_has_no_zone_minutes(owner: Engine) -> None:
+    """Zeros would count as a measured day without movement in the healthspan."""
+    day = dt.date(2026, 5, 10)
+    with owner.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO strength_sessions (external_id, local_date, source) "
+                "VALUES ('gym', :d, 'opengym')"
+            ),
+            {"d": day},
+        )
+    compute_scores(get_engine(Role.ingest), day)
+    with get_engine(Role.ro).connect() as conn:
+        row = conn.execute(text("SELECT strain, zone_minutes FROM daily_scores")).one()
+    assert row.strain is not None and row.zone_minutes is None
+
+
+def test_logged_workout_counts_on_a_day_without_the_watch(owner: Engine) -> None:
+    day = dt.date(2027, 3, 10)
+    start = dt.datetime.combine(day, dt.time(18, 0), PRAGUE)
+    with owner.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO exercise_sessions (external_id, local_date, start_ts, end_ts, "
+                "activity_type, duration_min, avg_hr, source) VALUES "
+                "('by-hand', :d, :start, :end, 'bjj', 60, 150, 'manual')"
+            ),
+            {"d": day, "start": start, "end": start + dt.timedelta(hours=1)},
+        )
+    compute_scores(get_engine(Role.ingest), day)
+    with owner.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT strain, cardio_load, zone_minutes FROM daily_scores WHERE local_date = :d"
+            ),
+            {"d": day},
+        ).one()
+    assert row.cardio_load > 0 and row.strain > 0
+    assert row.zone_minutes is None
 
 
 def test_refresh_scores_uses_app_settings(owner: Engine) -> None:

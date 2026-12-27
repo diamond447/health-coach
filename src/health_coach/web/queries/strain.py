@@ -18,6 +18,7 @@ from health_coach.web.queries._common import (
     _activity_strains,
     _get_daily_score_row,
     _parse_date,
+    activity_name,
 )
 
 
@@ -153,16 +154,17 @@ def query_strain(conn: Connection, date_str: str | None = None, days: int = 30) 
                 "  coalesce(s.routine_name, s.day_name, 'Posilování') AS name, "
                 "  s.start_ts, s.end_ts, "
                 "  count(ss.id) FILTER ("
-                "    WHERE NOT ss.is_warmup AND coalesce(ss.reps, 0) > 0"
+                "    WHERE NOT ss.is_warmup AND coalesce(ss.reps, 0) > 0 "
+                "    AND (ss.rir IS NULL OR ss.rir <= 4)"
                 "  ) AS hard_sets, "
-                "  round(sum(ss.weight_kg * ss.reps) FILTER ("
-                "    WHERE NOT ss.is_warmup AND ss.weight_kg > 0 AND ss.reps > 0"
+                "  round(sum(ss.volume_kg) FILTER ("
+                "    WHERE NOT ss.is_warmup"
                 "  ), 1) AS volume_kg, "
                 "  round(avg(10 - ss.rir) FILTER ("
                 "    WHERE NOT ss.is_warmup AND ss.rir IS NOT NULL"
                 "  ), 1) AS mean_rpe "
                 "FROM strength_sessions s "
-                "LEFT JOIN strength_sets ss ON ss.session_id = s.id "
+                "LEFT JOIN v_strength_set ss ON ss.session_id = s.id "
                 "WHERE s.local_date = :d "
                 "GROUP BY s.id, s.routine_name, s.day_name, s.start_ts, s.end_ts"
             ),
@@ -205,7 +207,7 @@ def query_strain(conn: Connection, date_str: str | None = None, days: int = 30) 
             text(
                 "SELECT id, activity_type, start_ts, end_ts, duration_min, "
                 "       distance_km, avg_hr, max_hr "
-                "FROM exercise_sessions WHERE local_date = :d AND deleted_at IS NULL"
+                "FROM v_exercise WHERE local_date = :d"
             ),
             {"d": target_date},
         )
@@ -220,13 +222,13 @@ def query_strain(conn: Connection, date_str: str | None = None, days: int = 30) 
                 {
                     "start_minute": ex_start.hour * 60 + ex_start.minute,
                     "end_minute": ex_end.hour * 60 + ex_end.minute,
-                    "name": (ex["activity_type"] or "Aktivita").capitalize(),
+                    "name": activity_name(ex["activity_type"]).capitalize(),
                 }
             )
         activities.append(
             {
                 "type": ex["activity_type"] or "cardio",
-                "name": (ex["activity_type"] or "Aktivita").capitalize(),
+                "name": activity_name(ex["activity_type"]).capitalize(),
                 "start_time": f"{ex_start.hour:02d}:{ex_start.minute:02d}" if ex_start else None,
                 "end_time": f"{ex_end.hour:02d}:{ex_end.minute:02d}" if ex_end else None,
                 "duration_min": ex["duration_min"],
@@ -257,8 +259,6 @@ def query_strain(conn: Connection, date_str: str | None = None, days: int = 30) 
 
     week_strains: list[dict[str, Any]] = []
     w_d = week_start
-    sum_strain = 0.0
-    cnt_strain = 0
     while w_d <= target_date:
         row = week_strain_map.get(w_d)
         st_val = float(row["strain"]) if row and row.get("strain") is not None else None
@@ -267,9 +267,6 @@ def query_strain(conn: Connection, date_str: str | None = None, days: int = 30) 
         ms_val = (
             int(row["muscular_score"]) if row and row.get("muscular_score") is not None else None
         )
-        if st_val is not None:
-            sum_strain += st_val
-            cnt_strain += 1
         week_strains.append(
             {
                 "date": w_d.isoformat(),
@@ -280,8 +277,6 @@ def query_strain(conn: Connection, date_str: str | None = None, days: int = 30) 
             }
         )
         w_d += dt.timedelta(days=1)
-
-    avg_week_strain = round(sum_strain / cnt_strain, 1) if cnt_strain > 0 else None
 
     return {
         "date": target_date.isoformat(),
@@ -305,8 +300,7 @@ def query_strain(conn: Connection, date_str: str | None = None, days: int = 30) 
         "workout_windows": workout_windows,
         "activities": activities,
         "week_strains": week_strains,
-        "avg_week_strain": avg_week_strain,
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }
 
 
