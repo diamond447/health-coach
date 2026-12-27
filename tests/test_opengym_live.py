@@ -29,6 +29,7 @@ from health_coach.opengym.model import (
     plan_routine,
     read_routines,
 )
+from tests.mcp_result import json_result
 
 pytestmark = [
     pytest.mark.live,
@@ -246,18 +247,15 @@ def test_fit_live_flow(tmp_path: Any) -> None:
         async with Client(server) as client:
             # 3. Link
             res = await client.call_tool("link_opengym", {"code": code})
-            assert not res.is_error
-            assert res.structured_content["openGym_username"] == username
+            assert json_result(res)["openGym_username"] == username
 
             # 4. Get account
             acc = await client.call_tool("get_account", {})
-            assert not acc.is_error
-            assert acc.structured_content["openGym_username"] == username
+            assert json_result(acc)["openGym_username"] == username
 
             # 5. Plan session with a real exercise of the catalogue
             found = await client.call_tool("search_exercises", {"query": "barbell bench press"})
-            assert not found.is_error
-            exercise_id = found.structured_content["exercises"][0]["id"]
+            exercise_id = json_result(found)["exercises"][0]["id"]
             assert exercise_id == "0025"
             day = today()
             plan_res = await client.call_tool(
@@ -277,13 +275,11 @@ def test_fit_live_flow(tmp_path: Any) -> None:
                     ],
                 },
             )
-            assert not plan_res.is_error
-            assert plan_res.structured_content["status"] == "planned"
+            assert json_result(plan_res)["status"] == "planned"
 
             # 6. Verify with get_planned
             planned = await client.call_tool("get_planned", {"days": 7})
-            assert not planned.is_error
-            sched = planned.structured_content["schedule"]
+            sched = json_result(planned)["schedule"]
             today_entry = next((e for e in sched if e["date"] == day.isoformat()), None)
             assert today_entry is not None
             assert today_entry["routine_name"] == "Live Fit Workout"
@@ -301,7 +297,6 @@ def test_fit_live_flow(tmp_path: Any) -> None:
 
             # 7. Unlink
             unl = await client.call_tool("unlink_opengym", {})
-            assert not unl.is_error
-            assert unl.structured_content["status"] == "unlinked"
+            assert json_result(unl)["status"] == "unlinked"
 
     anyio.run(_run)
