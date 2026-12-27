@@ -3,6 +3,8 @@
 import datetime as dt
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from health_coach.analytics.compare import (
     V_DAILY_NUMERIC_COLUMNS,
     compare_period_metrics,
@@ -13,15 +15,12 @@ from health_coach.analytics.nutrition import (
     calculate_meal_distribution,
     calculate_nutrition_averages,
 )
-from health_coach.analytics.recovery import (
-    calculate_acute_chronic,
-    evaluate_readiness,
-)
+from health_coach.analytics.recovery import recovery_notes
 from health_coach.analytics.sleep import (
     calculate_bedtime_minutes,
     calculate_sleep_analysis,
 )
-from health_coach.analytics.tdee import calculate_tdee
+from health_coach.analytics.tdee import TdeeResult, calculate_tdee
 from health_coach.analytics.training import (
     compute_session_progress,
     least_squares_slope,
@@ -43,6 +42,7 @@ def test_tdee_calculation_high_confidence() -> None:
         start_trend_kg=78.0,
         end_trend_kg=78.75,
         weigh_ins=21,
+        previous_daily_kcals=kcals,
     )
     assert res.avg_intake == 2800.0
     assert res.trend_change_kg == 0.75
@@ -53,10 +53,47 @@ def test_tdee_calculation_high_confidence() -> None:
     assert res.weigh_ins == 21
 
 
+def test_tdee_leaves_out_partly_logged_days() -> None:
+    res = calculate_tdee(21, [2500.0] * 18 + [500.0] * 3, 80.0, 80.0, 15)
+    assert res.tdee == 2500.0
+    assert (res.logged_days, res.partial_days) == (18, 3)
+
+    # Too many of them leave too little to estimate from.
+    res = calculate_tdee(21, [2500.0] * 6 + [500.0] * 5, 80.0, 80.0, 15)
+    assert res.tdee is None and res.confidence == "none"
+
+
+def _cut_estimate(days_after: int) -> TdeeResult:
+    """2700 kcal is maintenance; the intake drops to 2200 `days_after` days before the end."""
+    intake = [2700.0] * 60 + [2200.0] * days_after
+    weight = trend = 85.0
+    trends = []
+    for kcal in intake:
+        weight += (kcal - 2700.0) / 7700.0
+        trend += 0.1 * (weight - trend)  # v_weight_trend
+        trends.append(trend)
+    return calculate_tdee(21, intake[-21:], trends[-22], trends[-1], 21, intake[-42:-21])
+
+
+def test_tdee_right_after_a_change_of_intake_is_not_confident() -> None:
+    # The lagging trend puts it 200 kcal under the real 2700, inside the reported margin.
+    res = _cut_estimate(21)
+    assert res.tdee is not None and res.margin is not None
+    assert res.tdee < 2520 and res.tdee + res.margin > 2700
+    assert (res.intake_change, res.confidence) == (-500.0, "low")
+
+    settled = _cut_estimate(42)
+    assert settled.tdee == pytest.approx(2700, abs=30)
+    assert (settled.margin, settled.confidence) == (200.0, "high")
+
+    # Nothing logged before the window: a change cannot be ruled out.
+    assert calculate_tdee(21, [2500.0] * 21, 80.0, 80.0, 21).confidence == "medium"
+
+
 def test_tdee_confidence_tiers() -> None:
     kcals_21 = [2500.0] * 21
     # High: logged >= 0.85*21 (18 days), weigh_ins >= 0.5*21 (11 days)
-    res_high = calculate_tdee(21, kcals_21[:18], 78.0, 78.0, 11)
+    res_high = calculate_tdee(21, kcals_21[:18], 78.0, 78.0, 11, kcals_21)
     assert res_high.confidence == "high"
 
     # Medium: logged >= 0.7*21 (15 days), weigh_ins >= 0.3*21 (7 days)
@@ -86,167 +123,11 @@ def test_tdee_confidence_tiers() -> None:
 # --- Recovery tests -------------------------------------------------------------------
 
 
-def test_recovery_acute_chronic_ratio() -> None:
-    # 28 days: daily load = 10 for the first 21 days, 20 for the last 7 days
-    loads = [10.0] * 21 + [20.0] * 7
-    # acute = 20.0; chronic = (21*10 + 7*20) / 28 = (210 + 140)/28 = 350/28 = 12.5
-    # ratio = 20 / 12.5 = 1.6
-    ratio = calculate_acute_chronic(loads)
-    assert ratio == 1.6
-
-    # Fewer than 7 days returns None
-    assert calculate_acute_chronic([10.0] * 6) is None
-    # Empty returns None
-    assert calculate_acute_chronic([]) is None
-
-
-def test_readiness_rules_green() -> None:
-    res = evaluate_readiness(
-        sleep_min=450,
-        rhr_z=-0.2,
-        hrv_z=0.5,
-        soreness=2,
-        energy=4,
-        acute_chronic_ratio=1.1,
-    )
-    assert res.flag == "green"
-    assert res.reasons == []
-    assert res.missing == []
-
-
-def test_readiness_rules_red_cases() -> None:
-    # Two red triggers: hrv_z <= -1.5 and sleep_min < 360
-    res1 = evaluate_readiness(
-        sleep_min=350,
-        rhr_z=0.0,
-        hrv_z=-1.6,
-        soreness=2,
-        energy=4,
-        acute_chronic_ratio=1.0,
-    )
-    assert res1.flag == "red"
-    assert len(res1.reasons) == 2
-
-    # Two red triggers: rhr_z >= 1.5 and acute_chronic > 1.5
-    res2 = evaluate_readiness(
-        sleep_min=420,
-        rhr_z=1.7,
-        hrv_z=0.0,
-        soreness=2,
-        energy=3,
-        acute_chronic_ratio=1.6,
-    )
-    assert res2.flag == "red"
-    assert len(res2.reasons) == 2
-
-    # Two red triggers: soreness >= 4 with energy <= 2, and sleep_min < 360
-    res3 = evaluate_readiness(
-        sleep_min=340,
-        rhr_z=0.5,
-        hrv_z=0.0,
-        soreness=5,
-        energy=1,
-        acute_chronic_ratio=1.0,
-    )
-    assert res3.flag == "red"
-    assert len(res3.reasons) == 2
-
-
-def test_readiness_rules_amber_cases() -> None:
-    # Only one red trigger (e.g. hrv_z = -1.6) -> triggers amber because hrv_z <= -1.0
-    res1 = evaluate_readiness(
-        sleep_min=420,
-        rhr_z=0.0,
-        hrv_z=-1.6,
-        soreness=2,
-        energy=4,
-        acute_chronic_ratio=1.0,
-    )
-    assert res1.flag == "amber"
-    assert any("HRV" in r for r in res1.reasons)
-
-    # Amber trigger: sleep_min < 390 (380 min)
-    res2 = evaluate_readiness(
-        sleep_min=380,
-        rhr_z=0.2,
-        hrv_z=0.2,
-        soreness=2,
-        energy=4,
-        acute_chronic_ratio=1.0,
-    )
-    assert res2.flag == "amber"
-    assert any("Sleep" in r for r in res2.reasons)
-
-    # Amber trigger: rhr_z >= 1.0 (1.2)
-    res3 = evaluate_readiness(
-        sleep_min=420,
-        rhr_z=1.2,
-        hrv_z=0.0,
-        soreness=1,
-        energy=5,
-        acute_chronic_ratio=1.0,
-    )
-    assert res3.flag == "amber"
-
-    # Amber trigger: soreness >= 4 (even with energy > 2)
-    res4 = evaluate_readiness(
-        sleep_min=420,
-        rhr_z=0.0,
-        hrv_z=0.0,
-        soreness=4,
-        energy=4,
-        acute_chronic_ratio=1.0,
-    )
-    assert res4.flag == "amber"
-
-    # Amber trigger: energy <= 2 (even with low soreness)
-    res5 = evaluate_readiness(
-        sleep_min=420,
-        rhr_z=0.0,
-        hrv_z=0.0,
-        soreness=2,
-        energy=2,
-        acute_chronic_ratio=1.0,
-    )
-    assert res5.flag == "amber"
-
-    # Amber trigger: acute_chronic > 1.3 (1.4)
-    res6 = evaluate_readiness(
-        sleep_min=420,
-        rhr_z=0.0,
-        hrv_z=0.0,
-        soreness=2,
-        energy=4,
-        acute_chronic_ratio=1.4,
-    )
-    assert res6.flag == "amber"
-
-
-def test_readiness_missing_metrics() -> None:
-    # Watch does not provide HRV
-    res = evaluate_readiness(
-        sleep_min=450,
-        rhr_z=0.1,
-        hrv_z=None,
-        soreness=2,
-        energy=4,
-        acute_chronic_ratio=1.0,
-    )
-    assert res.flag == "green"
-    assert "hrv_z" in res.missing
-
-    # No data at all -> unknown
-    res_unknown = evaluate_readiness(
-        sleep_min=None,
-        rhr_z=None,
-        hrv_z=None,
-        soreness=None,
-        energy=None,
-        acute_chronic_ratio=None,
-    )
-    assert res_unknown.flag == "unknown"
-    assert "no data available" in res_unknown.reasons[0]
-    assert len(res_unknown.missing) == 6
+def test_recovery_notes() -> None:
+    assert recovery_notes(sleep_min=420, rhr_z=0.0, hrv_z=0.0, soreness=2, energy=4) == []
+    assert recovery_notes(None, None, None, None, None) == []
+    notes = recovery_notes(sleep_min=340, rhr_z=-1.2, hrv_z=-1.6, soreness=5, energy=1)
+    assert [n.split()[0] for n in notes] == ["HRV", "Resting", "Slept", "High", "Low"]
 
 
 # --- Sleep tests ----------------------------------------------------------------------
@@ -283,7 +164,6 @@ def test_sleep_analysis_calculation() -> None:
             "minutes_light": 240,
             "minutes_rem": 100,
             "minutes_awake": 30,
-            "sleep_score": 85,
         },
         {
             "local_date": dt.date(2026, 10, 2),
@@ -294,7 +174,6 @@ def test_sleep_analysis_calculation() -> None:
             "minutes_light": 280,
             "minutes_rem": 110,
             "minutes_awake": 20,
-            "sleep_score": 90,
         },
         {
             "local_date": dt.date(2026, 10, 3),
@@ -305,15 +184,14 @@ def test_sleep_analysis_calculation() -> None:
             "minutes_light": 200,
             "minutes_rem": 100,
             "minutes_awake": 40,
-            "sleep_score": 75,
         },
     ]
 
-    res = calculate_sleep_analysis(sessions, tz)
+    res = calculate_sleep_analysis(sessions, tz, base_need_min=480)
     assert res.avg_duration_min == 420.0
     assert res.avg_efficiency == 87.3
     # Sleep debt: max(0, 480-420) + max(0, 480-480) + max(0, 480-360) = 60 + 0 + 120 = 180 min
-    assert res.sleep_debt_min == 180
+    assert res.total_shortfall_min == 180
     assert res.bedtime_consistency_sd_min is not None
     # 3 worst nights ordered by duration ascending
     assert res.worst_nights[0]["duration_min"] == 360
@@ -341,10 +219,10 @@ def test_least_squares_slope() -> None:
 
 def test_compute_session_progress() -> None:
     sets = [
-        {"is_warmup": True, "reps": 10, "weight_kg": 60.0},
-        {"is_warmup": False, "reps": 8, "weight_kg": 100.0, "rir": 2},
-        {"is_warmup": False, "reps": 6, "weight_kg": 105.0, "rir": 1},
-        {"is_warmup": False, "reps": 10, "weight_kg": 95.0, "rir": 3},
+        {"is_warmup": True, "reps": 10, "weight_kg": 60.0, "volume_kg": 600.0},
+        {"is_warmup": False, "reps": 8, "weight_kg": 100.0, "volume_kg": 800.0},
+        {"is_warmup": False, "reps": 6, "weight_kg": 105.0, "volume_kg": 630.0},
+        {"is_warmup": False, "reps": 10, "weight_kg": 95.0, "volume_kg": 950.0},
     ]
     prog = compute_session_progress(1, dt.date(2026, 10, 10), sets)
     # Top set: heaviest weight (105.0 x 6)
@@ -352,8 +230,6 @@ def test_compute_session_progress() -> None:
     assert prog.top_set_reps == 6.0
     # Working volume: 8*100 + 6*105 + 10*95 = 800 + 630 + 950 = 2380.0
     assert prog.volume_kg == 2380.0
-    # e1RM fallback: best of 100x8 (126.7) vs 105x6 (126.0) is 126.7
-    assert prog.e1rm_kg == 126.7
 
 
 def test_sum_hr_zones() -> None:

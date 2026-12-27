@@ -1,38 +1,19 @@
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { Skeleton } from "../components/Skeleton";
 import { TimeChart } from "../components/TimeChart";
 import { formatDateCzech, formatNumber } from "../helpers";
 import { ActivityResponse } from "../types";
+import { useApiData } from "../useApiData";
 
 interface ActivityScreenProps {
   date: string;
 }
 
 export function ActivityScreen({ date }: ActivityScreenProps) {
-  const [data, setData] = useState<ActivityResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const loadData = async (isRef = false) => {
-    if (isRef) setRefreshing(true);
-    else setLoading(true);
-
-    const res = await apiFetch<ActivityResponse>(
-      `/api/activity?date=${encodeURIComponent(date)}&days=30`
-    );
-    if (res.data) {
-      setData(res.data);
-    }
-    setLoading(false);
-    setRefreshing(false);
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [date]);
+  const { data, loading, refreshing, refresh } = useApiData<ActivityResponse>(
+    `/api/activity?date=${encodeURIComponent(date)}&days=30`
+  );
 
   const query = date ? `?date=${encodeURIComponent(date)}` : "";
   const dateFormatted = formatDateCzech(date);
@@ -44,7 +25,7 @@ export function ActivityScreen({ date }: ActivityScreenProps) {
         backHref={`/${query}`}
         backLabel="Zpět na Dnes"
         asOf={data?.as_of}
-        onRefresh={() => loadData(true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 

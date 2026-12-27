@@ -1,5 +1,6 @@
 /**
- * API client with session expiry detection, offline fallback, and error handling.
+ * API client with session expiry detection and error handling; the service worker answers
+ * while offline.
  */
 
 export interface ApiResult<T> {
@@ -17,6 +18,7 @@ class ApiState {
   sessionExpired: boolean = false;
   isOffline: boolean = false;
   offlineAsOf: string | null = null;
+  loadFailed: boolean = false;
   private listeners: Set<Listener> = new Set();
 
   subscribe(listener: Listener): () => void {
@@ -31,6 +33,13 @@ class ApiState {
   setSessionExpired(val: boolean): void {
     if (this.sessionExpired !== val) {
       this.sessionExpired = val;
+      this.notify();
+    }
+  }
+
+  setLoadFailed(val: boolean): void {
+    if (this.loadFailed !== val) {
+      this.loadFailed = val;
       this.notify();
     }
   }
@@ -63,14 +72,20 @@ if (typeof window !== "undefined") {
   });
 }
 
-const CACHE_PREFIX = "healthstats_cache_";
+// Earlier versions kept every answer in localStorage for good, past the 12 hours the
+// service worker allows. Its copies are the only ones now.
+try {
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith("healthstats_cache_")) localStorage.removeItem(key);
+  }
+} catch {
+  // Storage may be disabled.
+}
 
 /**
  * Fetch a JSON API endpoint with error and session expiry handling.
  */
 export async function apiFetch<T>(path: string): Promise<ApiResult<T>> {
-  const cacheKey = CACHE_PREFIX + path;
-
   try {
     const res = await fetch(path, {
       headers: {
@@ -109,51 +124,22 @@ export async function apiFetch<T>(path: string): Promise<ApiResult<T>> {
     }
 
     const json = (await res.json()) as T & { as_of?: string };
-    apiState.setOffline(false);
-
-    // Save to local storage for offline fallback
-    try {
-      localStorage.setItem(
-        cacheKey,
-        JSON.stringify({
-          data: json,
-          cachedAt: new Date().toISOString(),
-          asOf: json.as_of || null,
-        })
-      );
-    } catch {
-      // localStorage may be full or disabled; ignore
-    }
+    // Without a connection the service worker answers with a copy it saved.
+    const isOffline = res.headers.get("x-sw-cached-at") !== null;
+    apiState.setOffline(isOffline, isOffline ? json.as_of || null : undefined);
+    apiState.setLoadFailed(false);
 
     return {
       data: json,
       error: null,
       asOf: json.as_of || null,
-      isOffline: false,
+      isOffline,
       sessionExpired: false,
     };
   } catch (err: unknown) {
-    // Network failure or offline
+    // Network failure, or the service worker has no copy to answer with
     apiState.setOffline(true);
-
-    // Try fallback from localStorage
-    try {
-      const cached = localStorage.getItem(cacheKey);
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        apiState.setOffline(true, parsed.asOf);
-        return {
-          data: parsed.data as T,
-          error: null,
-          asOf: parsed.asOf || null,
-          isOffline: true,
-          sessionExpired: false,
-        };
-      }
-    } catch {
-      // Ignore cache parse errors
-    }
-
+    apiState.setLoadFailed(true);
     return {
       data: null,
       error: err instanceof Error ? err.message : "Chyba sítě",
@@ -187,6 +173,7 @@ export async function apiSend<T>(
       headers,
       body: body !== undefined && body !== null ? JSON.stringify(body) : undefined,
       redirect: "manual",
+      keepalive: true, // finishes also when the page is left or reloaded meanwhile
     });
 
     // 1. Session expired on opaqueredirect, 401, or 403

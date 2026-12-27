@@ -1,11 +1,10 @@
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { RingDial } from "../components/RingDial";
 import { Skeleton } from "../components/Skeleton";
-import { foodColor, formatDateCzech, formatDecimal, formatNumber, formatTime } from "../helpers";
+import { foodColor, formatDateCzech, formatDecimal, formatNumber, formatTime, isToday } from "../helpers";
 import { NutritionResponse } from "../types";
+import { useApiData } from "../useApiData";
 
 interface NutritionScreenProps {
   date: string;
@@ -28,35 +27,19 @@ function itemMacros(it: NutritionResponse["meals"][number]["items"][number]): st
 }
 
 export function NutritionScreen({ date, onDateChange }: NutritionScreenProps) {
-  const [data, setData] = useState<NutritionResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const loadData = async (isRef = false) => {
-    if (isRef) setRefreshing(true);
-    else setLoading(true);
-
-    const res = await apiFetch<NutritionResponse>(`/api/nutrition?date=${encodeURIComponent(date)}`);
-    if (res.data) {
-      setData(res.data);
-    }
-    setLoading(false);
-    setRefreshing(false);
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [date]);
+  const { data, loading, refreshing, refresh } = useApiData<NutritionResponse>(
+    `/api/nutrition?date=${encodeURIComponent(date)}`
+  );
 
   const dateFormatted = formatDateCzech(date);
-  const targetKcal = data?.target_kcal ?? 2400;
+  const targetKcal = data?.target_kcal ?? null;
   const currentKcal = data?.kcal ?? 0;
-  const remKcal = targetKcal - currentKcal;
+  const remKcal = targetKcal === null ? null : targetKcal - currentKcal;
 
   // Week chart geometry
-  const maxKcal = Math.max(3000, targetKcal + 500, ...(data?.week.map((d) => d.kcal) || [3000]));
+  const maxKcal = Math.max(3000, (targetKcal ?? 0) + 500, ...(data?.week.map((d) => d.kcal) || [3000]));
   const H = 100;
-  const targetB = Math.round((targetKcal / maxKcal) * H);
+  const targetB = targetKcal === null ? null : Math.round((targetKcal / maxKcal) * H);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
@@ -65,7 +48,7 @@ export function NutritionScreen({ date, onDateChange }: NutritionScreenProps) {
         date={date}
         onDateChange={onDateChange}
         asOf={data?.as_of}
-        onRefresh={() => loadData(true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 
@@ -91,29 +74,37 @@ export function NutritionScreen({ date, onDateChange }: NutritionScreenProps) {
           {/* Ring dial & summary */}
           <div style={{ display: "flex", alignItems: "center", gap: "16px" }}>
             <RingDial
-              value={currentKcal}
-              max={targetKcal}
+              value={targetKcal === null ? null : currentKcal}
+              max={targetKcal ?? 1}
               size={132}
               stroke-width={9}
               displayValue={formatNumber(currentKcal)}
               color={foodColor()}
-              ariaLabel={`Příjem ${currentKcal} z ${targetKcal} kcal`}
-              sublabel={`Z ${formatNumber(targetKcal)} KCAL`}
+              ariaLabel={targetKcal === null ? `Příjem ${currentKcal} kcal` : `Příjem ${currentKcal} z ${targetKcal} kcal`}
+              sublabel={targetKcal === null ? "KCAL" : `Z ${formatNumber(targetKcal)} KCAL`}
               sublabelColor="#FFC98A"
             />
             <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
               <div style={{ fontSize: "22px", fontWeight: 800 }}>
-                {remKcal >= 0 ? `zbývá ${formatNumber(remKcal)} kcal` : `překročeno o ${formatNumber(-remKcal)} kcal`}
+                {remKcal === null
+                  ? "bez cíle kalorií"
+                  : remKcal >= 0
+                  ? `zbývá ${formatNumber(remKcal)} kcal`
+                  : `překročeno o ${formatNumber(-remKcal)} kcal`}
               </div>
+              {remKcal === null && (
+                <div style={{ fontSize: "14px", color: "#C9CED6" }}>Cíl ti nastaví kouč v Claude.</div>
+              )}
               {data.phase && (
                 <div style={{ fontSize: "14px", color: "#C9CED6" }}>
                   Fáze: {data.phase}
                   {data.weekly_rate_target_kg !== null &&
-                    `, cíl ${formatDecimal(data.weekly_rate_target_kg, 1, true)} kg/týden`}
+                    `, cíl ${data.weekly_rate_target_kg.map((kg) => formatDecimal(kg, 1, true)).join(" až ")} kg/týden`}
                 </div>
               )}
               <div style={{ fontSize: "13px", color: "#9BA3AF" }}>
-                Zapsáno {data.meals_count} {data.meals_count === 1 ? "jídlo" : data.meals_count < 5 ? "jídla" : "jídel"}
+                {data.meals_count >= 2 && data.meals_count <= 4 ? "Zapsána" : "Zapsáno"} {data.meals_count}{" "}
+                {data.meals_count === 1 ? "jídlo" : data.meals_count < 5 ? "jídla" : "jídel"}
                 {data.last_logged_time ? ` · poslední ${formatTime(data.last_logged_time)}` : ""}
               </div>
             </div>
@@ -133,14 +124,14 @@ export function NutritionScreen({ date, onDateChange }: NutritionScreenProps) {
             >
               <div style={{ fontSize: "15px", fontWeight: 700 }}>Makra</div>
               {data.macros.map((m, idx) => {
-                const pct = m.target ? Math.min(100, Math.round((m.val / m.target) * 100)) : 0;
+                const pct = m.target ? Math.min(100, Math.round(((m.val ?? 0) / m.target) * 100)) : 0;
                 return (
                   <div key={idx} style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: "14px" }}>
                       <span>{m.name}</span>
                       <span>
                         <span style={{ fontWeight: 700 }}>{formatNumber(m.val)}</span>
-                        <span style={{ color: "#9BA3AF" }}> / {m.target} g</span>
+                        <span style={{ color: "#9BA3AF" }}>{m.target ? ` / ${m.target} g` : " g"}</span>
                       </span>
                     </div>
                     <div style={{ height: "10px", borderRadius: "5px", background: "#23272E" }}>
@@ -184,15 +175,24 @@ export function NutritionScreen({ date, onDateChange }: NutritionScreenProps) {
                   <div style={{ fontSize: "18px", fontWeight: 700 }}>
                     {data.energy_balance.tdee ? formatNumber(data.energy_balance.tdee) : "–"}
                   </div>
+                  {data.energy_balance.tdee_margin !== null && (
+                    <div style={{ fontSize: "12px", color: "#9BA3AF" }}>
+                      odhad ± {formatNumber(data.energy_balance.tdee_margin)}
+                    </div>
+                  )}
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
-                  <div style={{ fontSize: "12px", color: "#9BA3AF" }}>Bilance</div>
+                  <div style={{ fontSize: "12px", color: "#9BA3AF" }}>
+                    {isToday(data.date) ? "Dnes zatím" : "Bilance"}
+                  </div>
                   <div
                     style={{
                       fontSize: "18px",
                       fontWeight: 700,
-                      color:
-                        (data.energy_balance.balance ?? 0) <= 0
+                      // The whole day is spent already in the estimate, but not eaten yet.
+                      color: isToday(data.date)
+                        ? undefined
+                        : (data.energy_balance.balance ?? 0) <= 0
                           ? "#5FE39E"
                           : "#FFB15C",
                     }}
@@ -277,7 +277,7 @@ export function NutritionScreen({ date, onDateChange }: NutritionScreenProps) {
                         style={{ display: "flex", flexDirection: "column", gap: "2px", fontSize: "13px" }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", gap: "8px", color: "#C9CED6" }}>
-                          <span>{it.name}</span>
+                          <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{it.name}</span>
                           <span style={{ color: "#9BA3AF", whiteSpace: "nowrap" }}>{formatNumber(it.kcal)} kcal</span>
                         </div>
                         <div style={{ fontSize: "12px", color: "#9BA3AF" }}>
@@ -322,17 +322,19 @@ export function NutritionScreen({ date, onDateChange }: NutritionScreenProps) {
                   height: "100px",
                 }}
               >
-                <div
-                  style={{
-                    position: "absolute",
-                    left: 0,
-                    right: 0,
-                    bottom: `${targetB}px`,
-                    height: "2px",
-                    background: "#FFB15C",
-                    zIndex: 2,
-                  }}
-                />
+                {targetB !== null && (
+                  <div
+                    style={{
+                      position: "absolute",
+                      left: 0,
+                      right: 0,
+                      bottom: `${targetB}px`,
+                      height: "2px",
+                      background: "#FFB15C",
+                      zIndex: 2,
+                    }}
+                  />
+                )}
                 {data.week.map((d, idx) => {
                   const barH = Math.min(100, Math.round((d.kcal / maxKcal) * H));
                   const barColor = d.protein_hit ? "#FFB15C" : "#8A5A2B";
@@ -374,7 +376,7 @@ export function NutritionScreen({ date, onDateChange }: NutritionScreenProps) {
                 ))}
               </div>
               <div style={{ fontSize: "12px", color: "#9BA3AF" }}>
-                Oranžová čára = cíl kcal · světlejší sloupec = splněné bílkoviny
+                {targetB !== null && "Oranžová čára = cíl kcal · "}světlejší sloupec = splněné bílkoviny
               </div>
             </div>
           )}

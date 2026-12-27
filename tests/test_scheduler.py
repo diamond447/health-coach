@@ -1,3 +1,7 @@
+import signal
+import subprocess
+import sys
+
 import pytest
 from pydantic import SecretStr
 
@@ -15,7 +19,7 @@ def test_opengym_jobs_only_when_configured() -> None:
     assert {j.id for j in build_scheduler(Settings(opengym_url=None)).get_jobs()} == {
         "derived_snapshot",
         "scores_recent",
-        "scores_week",
+        "scores_history",
         "healthspan_recent",
     }
     configured = Settings(
@@ -26,7 +30,7 @@ def test_opengym_jobs_only_when_configured() -> None:
     assert "opengym_workouts" in ids
     assert "opengym_catalogue" in ids
     assert "scores_recent" in ids
-    assert "scores_week" in ids
+    assert "scores_history" in ids
     assert "healthspan_recent" in ids
 
 
@@ -58,6 +62,7 @@ def _patch_ingest(monkeypatch: pytest.MonkeyPatch, rows: int) -> list[int]:
     monkeypatch.setattr(
         sync, "sync_type", lambda c, e, spec, s, t: sync.TypeResult(spec.name, 1, rows)
     )
+    monkeypatch.setattr(sync, "catch_up", lambda engine, spec, start: start)
     monkeypatch.setattr(
         scores, "refresh_scores", lambda engine, days_back: refreshed.append(days_back)
     )
@@ -65,6 +70,7 @@ def _patch_ingest(monkeypatch: pytest.MonkeyPatch, rows: int) -> list[int]:
     return refreshed
 
 
+@pytest.mark.usefixtures("migrated_db")  # run_job writes sync_state
 def test_scores_refresh_right_after_an_ingest_with_data(monkeypatch: pytest.MonkeyPatch) -> None:
     from health_coach.jobs import scheduler
 
@@ -74,6 +80,7 @@ def test_scores_refresh_right_after_an_ingest_with_data(monkeypatch: pytest.Monk
     assert refreshed == [1, 7]  # capped at a week
 
 
+@pytest.mark.usefixtures("migrated_db")  # run_job writes sync_state
 def test_no_score_refresh_after_an_empty_ingest(monkeypatch: pytest.MonkeyPatch) -> None:
     from health_coach.jobs import scheduler
 
@@ -82,6 +89,7 @@ def test_no_score_refresh_after_an_empty_ingest(monkeypatch: pytest.MonkeyPatch)
     assert refreshed == []
 
 
+@pytest.mark.usefixtures("migrated_db")  # run_job writes sync_state
 def test_scores_refresh_after_changed_opengym_workouts(monkeypatch: pytest.MonkeyPatch) -> None:
     from health_coach.ingest import opengym
     from health_coach.jobs import scheduler
@@ -107,7 +115,7 @@ def test_all_jobs_with_full_configuration() -> None:
     assert set(jobs) == {
         "derived_snapshot",
         "scores_recent",
-        "scores_week",
+        "scores_history",
         "healthspan_recent",
         "opengym_workouts",
         "opengym_catalogue",
@@ -134,7 +142,7 @@ def test_all_jobs_registered_when_fully_configured() -> None:
     assert {j.id for j in build_scheduler(settings).get_jobs()} == {
         "derived_snapshot",
         "scores_recent",
-        "scores_week",
+        "scores_history",
         "healthspan_recent",
         "opengym_workouts",
         "opengym_catalogue",
@@ -145,3 +153,47 @@ def test_all_jobs_registered_when_fully_configured() -> None:
         "google_week",
         "google_month",
     }
+
+
+WORKER = """
+import time
+from apscheduler.schedulers.blocking import BlockingScheduler
+from health_coach.config import Settings
+from health_coach.jobs import scheduler
+
+def job():
+    print("started", flush=True)
+    time.sleep(1)
+    print("finished", flush=True)
+
+def build(settings):
+    worker = BlockingScheduler()
+    worker.add_job(job)
+    return worker
+
+scheduler.build_scheduler = build
+scheduler.run(Settings(ntfy_topic=None, opengym_url=None))
+"""
+
+
+def test_stopping_the_worker_lets_the_running_job_finish() -> None:
+    # Several at once: the signal then also arrives while the scheduler is submitting the job.
+    workers = [
+        subprocess.Popen(  # noqa: S603
+            [sys.executable, "-c", WORKER], stdout=subprocess.PIPE, text=True
+        )
+        for _ in range(5)
+    ]
+    try:
+        for worker in workers:
+            assert worker.stdout is not None
+            assert worker.stdout.readline() == "started\n"
+            worker.send_signal(signal.SIGTERM)
+        for worker in workers:
+            assert worker.wait(timeout=30) == 0
+            assert worker.stdout is not None
+            assert worker.stdout.read() == "finished\n"
+    finally:
+        for worker in workers:
+            with worker:  # a hung one would hang the test run
+                worker.kill()

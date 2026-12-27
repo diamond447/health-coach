@@ -103,7 +103,7 @@ class OpenFoodFactsClient:
                     "search_terms": query,
                     "json": 1,
                     "page_size": limit,
-                    "fields": "code,product_name,brands,nutriments",
+                    "fields": "code,product_name,brands,nutriments,serving_quantity",
                 },
             )
             resp.raise_for_status()

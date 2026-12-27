@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { apiSend, apiState } from "./api";
+import { apiFetch, apiSend, apiState } from "./api";
 
 describe("apiSend security and error handling", () => {
   beforeEach(() => {
@@ -31,6 +31,7 @@ describe("apiSend security and error handling", () => {
       },
       body: JSON.stringify({ test: 1 }),
       redirect: "manual",
+      keepalive: true,
     });
     expect(res.data).toEqual({ status: "ok" });
     expect(res.sessionExpired).toBe(false);
@@ -135,4 +136,31 @@ describe("apiSend security and error handling", () => {
     expect(apiState.isOffline).toBe(true);
     expect(res.error).toBe("Nepodařilo se uložit, zkus to znovu");
   });
+});
+
+it("says that a copy saved by the service worker is offline data", async () => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue({
+    ok: true,
+    status: 200,
+    headers: new Headers({ "content-type": "application/json", "x-sw-cached-at": "1" }),
+    json: async () => ({ as_of: "2026-12-24T08:00+01:00" }),
+  } as unknown as Response);
+
+  const res = await apiFetch("/api/day");
+  expect(res.isOffline).toBe(true);
+  expect([apiState.isOffline, apiState.offlineAsOf]).toEqual([true, "2026-12-24T08:00+01:00"]);
+  vi.restoreAllMocks();
+  apiState.setOffline(false);
+});
+
+it("keeps no copy of the health data outside the service worker", async () => {
+  localStorage.clear();
+  globalThis.fetch = vi.fn().mockResolvedValue(
+    new Response(JSON.stringify({ steps: 1 }), { headers: { "content-type": "application/json" } }),
+  );
+  await apiFetch("/api/day");
+  expect(localStorage.length).toBe(0);
+
+  globalThis.fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 503 }));
+  expect((await apiFetch("/api/day")).data).toBeNull();
 });

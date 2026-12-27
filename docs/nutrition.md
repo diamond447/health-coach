@@ -85,7 +85,7 @@ Daily reference values (DRH / NRV) follow official standards:
 | Nutrient | Czech name | Group | Unit | Limit | Source |
 | --- | --- | --- | --- | --- | --- |
 | `sodium` | Sodík | minerály | mg | < 2 000 | WHO (2012) Sodium intake guideline |
-| `sugar` | Cukry | ostatní | g | < 50 | WHO (2015) Free sugars guideline (10 % of 2000 kcal) |
+| `sugar` | Cukry | ostatní | g | < 90 | Regulation (EU) 1169/2011 Annex XIII Part B (total sugars) |
 | `saturated_fat` | Nasycené tuky | ostatní | g | < 22 | Nordic / DGE / EFSA (10 % of 2000 kcal) |
 | `caffeine` | Kofein | ostatní | mg | ≤ 400 | EFSA (2015) Safety of caffeine opinion |
 

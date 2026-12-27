@@ -1,6 +1,7 @@
 """Conventions shared by all tools: compact tables, rounding, date ranges, audit."""
 
 import datetime as dt
+import enum
 import functools
 import json
 import logging
@@ -24,6 +25,7 @@ log = logging.getLogger(__name__)
 
 MAX_RANGE_DAYS = 400
 DEFAULT_RANGE_DAYS = 7
+OLD_ENTRY_DAYS = 60
 
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False)
@@ -45,6 +47,20 @@ DATA_NOTE = (
 
 def today() -> dt.date:
     return dt.datetime.now(get_settings().tz).date()
+
+
+def check_day(day: dt.date) -> dict[str, str]:
+    """Guard a date that a tool is about to write. A model that takes the wrong year would
+    otherwise put the latest weigh-in a year ahead, where it hides every real one.
+
+    Raises for a date beyond tomorrow (a meal can be logged ahead) and returns a `warning`
+    field for one long past, which can be right."""
+    days = (day - today()).days
+    if days > 1:
+        raise ToolError(f"{day} is in the future (today is {today()}): check the year")
+    if days < -OLD_ENTRY_DAYS:
+        return {"warning": f"logged on {day}, {-days} days ago: check that the year is right"}
+    return {}
 
 
 def jsonable(value: Any) -> Any:
@@ -110,6 +126,21 @@ def _rows_returned(result: Any) -> int | None:
     return None
 
 
+def _described(name: str, value: Any) -> Any:
+    """What the audit keeps of an argument: IDs, dates and switches as they are, of the rest
+    only the kind and size. Meals, notes and measurements stay in their own tables, where a
+    deleted one is really gone."""
+    if value is None or isinstance(value, (bool, dt.date, enum.Enum)):
+        return value
+    if isinstance(value, int) and (name == "id" or name.endswith("_id")):
+        return value
+    if isinstance(value, str):
+        return f"text, {len(value)} characters"
+    if isinstance(value, (list, tuple, dict)):
+        return f"{len(value)} items"
+    return type(value).__name__
+
+
 def _write_audit(
     tool: str, args: dict[str, Any], rows: int | None, ms: int, err: str | None
 ) -> None:
@@ -123,7 +154,9 @@ def _write_audit(
                 ),
                 {
                     "tool": tool,
-                    "args": json.dumps(jsonable(args)),
+                    "args": json.dumps(
+                        jsonable({name: _described(name, value) for name, value in args.items()})
+                    ),
                     "subject": token.subject if token else None,
                     "rows": rows,
                     "ms": ms,
@@ -144,7 +177,9 @@ def audited[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
             result = fn(*args, **kwargs)
         except Exception as exc:
             ms = int((time.monotonic() - started) * 1000)
-            _write_audit(fn.__name__, dict(kwargs), None, ms, f"{type(exc).__name__}: {exc}"[:500])
+            # The first line only: PostgreSQL and SQLAlchemy add the stored values below it.
+            message = f"{type(exc).__name__}: {exc}".split("\n", 1)[0][:500]
+            _write_audit(fn.__name__, dict(kwargs), None, ms, message)
             raise
         ms = int((time.monotonic() - started) * 1000)
         _write_audit(fn.__name__, dict(kwargs), _rows_returned(result), ms, None)

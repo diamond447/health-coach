@@ -1,5 +1,4 @@
 import { useEffect, useState } from "preact/hooks";
-import { apiFetch } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { Skeleton } from "../components/Skeleton";
@@ -10,12 +9,14 @@ import {
   formatDecimal,
   formatDuration,
   formatDurationShort,
+  hours,
   formatNumber,
   getTodayString,
   isToday,
   recoveryColor,
 } from "../helpers";
 import { TrendsResponse } from "../types";
+import { useApiData } from "../useApiData";
 
 interface TrendsScreenProps {
   end?: string;
@@ -33,9 +34,6 @@ export function TrendsScreen({
   onDateChange,
 }: TrendsScreenProps) {
   const [days, setDays] = useState<7 | 30 | 90>(() => initialDays || 30);
-  const [data, setData] = useState<TrendsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
     if (initialDays && initialDays !== days) {
@@ -50,25 +48,9 @@ export function TrendsScreen({
   const rangeLabel = formatDateRangeCzech(startDate, currentDate);
   const isAtToday = isToday(currentDate) || currentDate >= getTodayString();
 
-  const loadData = async (isRef = false) => {
-    if (isRef) setRefreshing(true);
-    else setLoading(true);
-
-    const queryDate =
-      end || (date && date !== getTodayString() ? date : undefined)
-        ? `&date=${encodeURIComponent(currentDate)}`
-        : "";
-    const res = await apiFetch<TrendsResponse>(`/api/trends?days=${days}${queryDate}`);
-    if (res.data) {
-      setData(res.data);
-    }
-    setLoading(false);
-    setRefreshing(false);
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [days, currentDate]);
+  const { data, loading, refreshing, refresh } = useApiData<TrendsResponse>(
+    `/api/trends?days=${days}&date=${encodeURIComponent(currentDate)}`
+  );
 
   const handleDaysChange = (newDays: 7 | 30 | 90) => {
     setDays(newDays);
@@ -98,14 +80,14 @@ export function TrendsScreen({
     }
   };
 
-  const targetKcal = data?.kcal.target || 2400;
+  const targetKcal = data?.kcal.target ?? undefined;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
       <Header
         title="Trendy"
         asOf={data?.as_of}
-        onRefresh={() => loadData(true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 
@@ -361,6 +343,7 @@ export function TrendsScreen({
                   label: "HRV",
                   color: "#5FE39E",
                   unit: "ms",
+                  format: (v) => `${Math.round(v)} ms`,
                   kind: "line",
                 },
                 {
@@ -409,24 +392,21 @@ export function TrendsScreen({
             <TimeChart
               points={data.sleep.series.map((s) => ({
                 date: s.date,
-                values: [s.val],
+                values: [hours(s.val)], // the axis gets whole hours
               }))}
               series={[
                 {
                   label: "Spánek",
                   color: "#9C8CFF",
-                  unit: "min",
-                  format: formatDurationShort,
+                  unit: "h",
+                  format: (h) => formatDurationShort(h * 60),
                   kind: "bar",
                 },
               ]}
               height={80}
               yAxis={true}
               xAxis={false}
-              tickFormat={(min) => {
-                const h = min / 60;
-                return `${h % 1 === 0 ? h : formatDecimal(h, 1)} h`;
-              }}
+              tickFormat={(h) => `${h % 1 === 0 ? h : formatDecimal(h, 1)} h`}
               ariaLabel="Trend spánku"
             />
           </div>
@@ -540,6 +520,8 @@ export function TrendsScreen({
                   unit: "kg",
                   format: (v) => `${formatDecimal(v, 1)} kg`,
                   kind: "line",
+                  // A few days without a weigh-in do not break a 7-day average.
+                  maxGap: 7,
                 },
               ]}
               height={90}
@@ -590,9 +572,11 @@ export function TrendsScreen({
               xAxis={false}
               ariaLabel="Trend příjmu kalorií"
             />
-            <div style={{ fontSize: "12px", color: "#9BA3AF" }}>
-              Oranžová čára = cíl {formatNumber(targetKcal)} kcal
-            </div>
+            {targetKcal !== undefined && (
+              <div style={{ fontSize: "12px", color: "#9BA3AF" }}>
+                Oranžová čára = cíl {formatNumber(targetKcal)} kcal
+              </div>
+            )}
           </div>
         </>
       )}

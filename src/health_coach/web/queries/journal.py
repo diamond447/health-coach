@@ -65,7 +65,8 @@ def query_journal(
             "note": r["note"],
             "active": True,
         }
-        if r["created_at"]:
+        # Shown as "logged by the coach", so taps in the app do not count.
+        if r["source"] == "chat":
             tz = get_settings().tz
             local_ts = r["created_at"].astimezone(tz)
             logged_time = f"{local_ts.hour:02d}:{local_ts.minute:02d}"
@@ -101,12 +102,12 @@ def query_journal(
                 "behavior": b,
                 "name": BEHAVIOR_LABELS.get(b, b.replace("_", " ").capitalize()),
                 "difference_pp": diff,
+                "margin_pp": round(item["margin_pp"]),
+                "clear": item["clear"],
                 "with_count": item["with_count"],
                 "without_count": item["without_count"],
             }
         )
-    # Sort by absolute difference
-    insights_formatted.sort(key=lambda x: abs(x["difference_pp"]), reverse=True)
 
     insufficient_formatted: list[dict[str, Any]] = []
     for item in data["insufficient"]:
@@ -136,7 +137,7 @@ def query_journal(
         "insufficient": insufficient_formatted,
         "can_write": can_write,
         "options": JOURNAL_OPTIONS,
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }
 
 

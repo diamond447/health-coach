@@ -16,12 +16,14 @@ import httpx
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from health_coach.fit.settings import FitSettings
 from health_coach.fit.store import FitStore
+from health_coach.mcp_server.common import compact_json
 from health_coach.opengym.catalogue import (
+    fetch_aliases,
     fetch_catalogue,
     merge_custom_exercises,
     search_catalogue,
@@ -133,17 +135,17 @@ class PlanExerciseSet(BaseModel):
         default=None,
         ge=0.0,
         le=10.0,
-        description="Reps in reserve (0..10)",
+        description="Reps in reserve (0..10) of a done set; a plan has no such target: use note",
     )
     rpe: float | None = Field(
         default=None,
         ge=1.0,
         le=10.0,
-        description="Rate of perceived exertion (1..10)",
+        description="Perceived exertion (1..10) of a done set; a plan has no such target: use note",
     )
     warmup: bool = Field(
         default=False,
-        description="Warm-up set flag",
+        description="Warm-up set flag, for done sets only: a plan holds the working sets",
     )
 
     @field_validator("reps")
@@ -234,11 +236,7 @@ class PlanExercise(BaseModel):
     )
     progression: bool | None = Field(
         default=None,
-        description="Progression enabled flag",
-    )
-    reps_range: str | None = Field(
-        default=None,
-        description="Rep range string (e.g. 8-12)",
+        description="As get_routine returns it; ignored, a planned session keeps its weights",
     )
 
     @model_validator(mode="before")
@@ -251,6 +249,7 @@ class PlanExercise(BaseModel):
                 data["rest_s"] = data["rest_sec"]
             if "notes" in data and "note" not in data:
                 data["note"] = data["notes"]
+            data.pop("exercise_name", None)  # get_routine returns it beside the ID
         return data
 
     @field_validator("exercise_id")
@@ -349,6 +348,11 @@ def _validate_date(date_str: str, tz: ZoneInfo) -> dt.date:
 def _build_exercise_spec(ex: PlanExercise) -> ExerciseSpec:
     note_val = ex.note or ex.notes
     if isinstance(ex.sets, list):
+        if any(s.warmup for s in ex.sets):
+            # openGym ramps warm-ups up itself; here they would open as working sets.
+            raise ToolError(
+                f"{ex.exercise_id}: plan the working sets only; put warm-ups into note."
+            )
         set_count = len(ex.sets)
         per_set_reps: list[int | str] = [s.reps for s in ex.sets]
         has_any_weight = any(s.weight_kg is not None for s in ex.sets)
@@ -375,15 +379,21 @@ def _build_exercise_spec(ex: PlanExercise) -> ExerciseSpec:
     else:
         set_count = int(ex.sets)
         w_val = rnd_kg(ex.weight_kg, 0.01)
-        if ex.pyramid:
-            per_set_reps = list(ex.pyramid)
+        # openGym has "max" only as a per-set target
+        pyramid = ex.pyramid or (["max"] * set_count if ex.reps == "max" else None)
+        if pyramid:
+            per_set_reps = list(pyramid)
             per_set_weights = (
-                [rnd_kg(w, 0.01) or 0.0 for w in ex.pyramid_weight] if ex.pyramid_weight else None
+                [rnd_kg(w, 0.01) or 0.0 for w in ex.pyramid_weight]
+                if ex.pyramid_weight
+                else [w_val] * len(pyramid)
+                if w_val
+                else None
             )
             first_w = per_set_weights[0] if per_set_weights else w_val
             return ExerciseSpec(
                 exercise_id=ex.exercise_id,
-                sets=len(ex.pyramid),
+                sets=len(pyramid),
                 weight=first_w,
                 reps=per_set_reps[0] if isinstance(per_set_reps[0], int) else None,
                 per_set_weights=per_set_weights,
@@ -392,6 +402,10 @@ def _build_exercise_spec(ex: PlanExercise) -> ExerciseSpec:
                 superset_group=ex.superset_group,
                 notes=note_val.strip() if note_val else None,
                 progression=False,
+            )
+        if not (ex.reps or ex.reps_min or ex.reps_max):
+            raise ToolError(
+                f"{ex.exercise_id}: say how many reps (reps, or reps_min and reps_max)."
             )
         return ExerciseSpec(
             exercise_id=ex.exercise_id,
@@ -406,6 +420,86 @@ def _build_exercise_spec(ex: PlanExercise) -> ExerciseSpec:
             superset_group=ex.superset_group,
             notes=note_val.strip() if note_val else None,
             progression=False,
+        )
+
+
+def _performed_sets(ex: PlanExercise) -> list[PlanExerciseSet]:
+    """The sets of a finished exercise. What is missing is asked for, never made up."""
+    if isinstance(ex.sets, list):
+        sets = ex.sets
+    elif ex.pyramid:
+        weights = ex.pyramid_weight or [ex.weight_kg or 0.0] * len(ex.pyramid)
+        if len(weights) != len(ex.pyramid):
+            raise ToolError(f"{ex.exercise_id}: pyramid and pyramid_weight differ in length.")
+        sets = [
+            PlanExerciseSet(reps=r, weight_kg=w) for r, w in zip(ex.pyramid, weights, strict=True)
+        ]
+    elif ex.reps is not None:
+        sets = [PlanExerciseSet(reps=ex.reps, weight_kg=ex.weight_kg) for _ in range(ex.sets)]
+    else:
+        raise ToolError(f"{ex.exercise_id}: say how many reps were done (reps, or per set).")
+    if any(s.reps == "max" for s in sets):
+        raise ToolError(f"{ex.exercise_id}: log the number of reps that were done, not 'max'.")
+    return [
+        s if s.weight_kg is not None else s.model_copy(update={"weight_kg": ex.weight_kg})
+        for s in sets
+    ]
+
+
+def _session_times(day: dt.date, tz: ZoneInfo) -> tuple[int, int]:
+    """Start and end in ms, needed by openGym's history. Like its own log of a described
+    session: an hour, from 18:00 on a past day and up to now on the current one."""
+    now = dt.datetime.now(tz)
+    if day < now.date():
+        start = dt.datetime.combine(day, dt.time(18), tz)
+        end = start + dt.timedelta(hours=1)
+    else:
+        end = now
+        start = max(end - dt.timedelta(hours=1), dt.datetime.combine(day, dt.time(), tz))
+    return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+
+
+def _done_sets(entries: Any) -> list[tuple[Any, Any]]:
+    return [(e.get("id"), e.get("sets")) for e in entries or [] if isinstance(e, dict)]
+
+
+def _without_nulls(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _without_nulls(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_without_nulls(v) for v in value]
+    return value
+
+
+def _exercise_names(state: dict[str, Any], settings: FitSettings) -> dict[str, str]:
+    """Exercise names by ID; without the catalogue (GitHub down) only the custom ones."""
+    try:
+        catalogue = fetch_catalogue(version=settings.opengym_version, use_cache=True)
+    except Exception:
+        log.warning("openGym catalogue unavailable; exercises are listed by ID")
+        catalogue = []
+    return {
+        str(ex["id"]): str(ex.get("n") or ex.get("name") or ex["id"])
+        for ex in merge_custom_exercises(catalogue, state.get("customEx") or [])
+        if isinstance(ex, dict) and ex.get("id")
+    }
+
+
+def _require_known_exercises(
+    exercises: list[PlanExercise], state: dict[str, Any], settings: FitSettings
+) -> None:
+    """Refuse made-up exercise IDs: openGym would show them as "Unknown exercise"."""
+    try:
+        known = {str(ex.get("id")) for ex in fetch_catalogue(version=settings.opengym_version)}
+        known |= fetch_aliases(settings.opengym_version).keys()
+    except Exception:
+        log.warning("openGym catalogue unavailable; exercise IDs not checked")
+        return
+    known |= {str(c.get("id")) for c in state.get("customEx") or [] if isinstance(c, dict)}
+    unknown = sorted({ex.exercise_id for ex in exercises} - known)
+    if unknown:
+        raise ToolError(
+            f"Unknown IDs: {', '.join(unknown)}. Find the right ones with search_exercises."
         )
 
 
@@ -608,8 +702,31 @@ def _get_client_for_subject(
 def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore) -> None:
     """Register all fit tools on the MCPServer instance."""
 
+    def tool(name: str, description: str, annotations: ToolAnnotations) -> Callable[..., Any]:
+        """Like server.tool, but the answer is one compact JSON text without nulls. The SDK
+        indents it and sends it a second time as structuredContent: four weeks of training
+        took a model 6,200 tokens to read instead of 2,300."""
+
+        def register(fn: Callable[..., Any]) -> Callable[..., Any]:
+            @functools.wraps(fn)
+            def wrapper(*args: Any, **kwargs: Any) -> TextContent:
+                return TextContent(
+                    type="text", text=compact_json(_without_nulls(fn(*args, **kwargs)))
+                )
+
+            server.add_tool(
+                wrapper,
+                name=name,
+                description=description,
+                annotations=annotations,
+                structured_output=False,
+            )
+            return fn
+
+        return register
+
     # 1. link_opengym
-    @server.tool(
+    @tool(
         name="link_opengym",
         description=(
             "Pair this assistant with your openGym account using the 8-character pairing code "
@@ -649,7 +766,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         }
 
     # 2. unlink_opengym
-    @server.tool(
+    @tool(
         name="unlink_opengym",
         description="Disconnect your openGym account from this assistant.",
         annotations=DESTRUCTIVE,
@@ -661,7 +778,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         return {"status": "unlinked" if deleted else "not_linked"}
 
     # 3. get_account
-    @server.tool(
+    @tool(
         name="get_account",
         description="Get openGym account profile, session status, and check token renewal.",
         annotations=READ,
@@ -692,11 +809,11 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         }
 
     # 4. search_exercises
-    @server.tool(
+    @tool(
         name="search_exercises",
         description=(
             "Search the exercise catalogue and user custom exercises by name, "
-            "muscle group, or equipment."
+            "muscle group, or equipment. The closest names come first; total counts all matches."
         ),
         annotations=READ,
     )
@@ -726,12 +843,13 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
 
         return {
             "count": len(results[:limit]),
+            "total": len(results),
             "exercises": [
                 {
                     "id": str(ex.get("id")),
                     "name": str(ex.get("n") or ex.get("name") or ""),
-                    "muscle_group": str(ex.get("mg") or ex.get("muscle_group") or ""),
                     "target": str(ex.get("tg") or ex.get("target") or ""),
+                    "secondary_muscles": [str(m) for m in ex.get("sm") or []],
                     "equipment": str(ex.get("eq") or ex.get("equipment") or ""),
                     "is_custom": bool(ex.get("custom") or str(ex.get("id", "")).startswith("c_")),
                 }
@@ -740,11 +858,12 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         }
 
     # 5. get_training_history
-    @server.tool(
+    @tool(
         name="get_training_history",
         description=(
             "Get recent completed workout sessions with exercises and sets (weight, reps, rir). "
-            "If exercise is specified, returns top set and e1RM progression trend."
+            "If exercise is specified (part of its name, or its ID), returns top set and e1RM "
+            "progression trend, one row per session and matching exercise."
         ),
         annotations=READ,
     )
@@ -772,15 +891,22 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         recent = [s for s in sessions if s.local_date >= cutoff]
         recent.sort(key=lambda s: s.local_date)
 
-        target_ex = exercise.strip().lower() if exercise else None
+        names = _exercise_names(state, settings)
+        wanted = exercise.strip().lower() if exercise else None
 
-        if target_ex:
+        if wanted:
             history_rows: list[dict[str, Any]] = []
-            for s in recent:
+            trained = {st.exercise_id for s in recent for st in s.sets}
+            # IDs are numbers ("0025"), so people and models ask by name
+            matching_ids = sorted(
+                eid
+                for eid in trained
+                if wanted == eid.lower()
+                or all(w in names.get(eid, "").lower() for w in wanted.split())
+            )
+            for s, eid in ((s, eid) for s in recent for eid in matching_ids):
                 matching_sets = [
-                    st
-                    for st in s.sets
-                    if target_ex in st.exercise_id.lower() and not st.is_warmup and st.done
+                    st for st in s.sets if st.exercise_id == eid and not st.is_warmup and st.done
                 ]
                 if not matching_sets:
                     continue
@@ -804,6 +930,8 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
                         {
                             "date": s.local_date.isoformat(),
                             "session_name": s.routine_name,
+                            "exercise_id": eid,
+                            "exercise_name": names.get(eid),
                             "top_weight_kg": rnd_kg(w, 0.5),
                             "reps": r,
                             "rir": float(top_set.rir) if top_set.rir is not None else None,
@@ -814,7 +942,8 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
             return {
                 "exercise": exercise,
                 "days": days,
-                "sessions_count": len(history_rows),
+                "sessions_count": len({r["date"] for r in history_rows}),
+                "exercises": {eid: names.get(eid) for eid in matching_ids},
                 "trend": history_rows,
             }
 
@@ -842,7 +971,8 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
                     "name": s.routine_name,
                     "notes": s.notes,
                     "exercises": [
-                        {"exercise_id": eid, "sets": sets_list} for eid, sets_list in ex_map.items()
+                        {"exercise_id": eid, "exercise_name": names.get(eid), "sets": sets_list}
+                        for eid, sets_list in ex_map.items()
                     ],
                 }
             )
@@ -854,7 +984,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         }
 
     # 6. get_routines
-    @server.tool(
+    @tool(
         name="get_routines",
         description="List all routine templates configured in the user's openGym account.",
         annotations=READ,
@@ -871,6 +1001,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
 
         state = data.get("state") or {}
         routines = read_routines(state)
+        names = _exercise_names(state, settings)
         is_lb = str(state.get("unit") or "kg").lower() == "lb"
 
         def to_kg(w: float | Decimal | None) -> float | None:
@@ -891,15 +1022,11 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
                     "exercises": [
                         {
                             "exercise_id": ex.id,
+                            "exercise_name": names.get(ex.id),
                             "sets": ex.sets,
                             "reps": ex.reps,
                             "reps_min": ex.reps_min,
                             "reps_max": ex.reps_max,
-                            "reps_range": (
-                                f"{ex.reps_min}-{ex.reps_max}"
-                                if ex.reps_min and ex.reps_max
-                                else None
-                            ),
                             "weight_kg": to_kg(ex.weight),
                             "pyramid": ex.pyramid,
                             "pyramid_weight": (
@@ -918,7 +1045,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         }
 
     # 7. get_routine
-    @server.tool(
+    @tool(
         name="get_routine",
         description="Get full configuration of a specific openGym routine by its routine ID.",
         annotations=READ,
@@ -939,6 +1066,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         if not match:
             raise ToolError(f"Routine '{routine_id}' not found.")
 
+        names = _exercise_names(state, settings)
         is_lb = str(state.get("unit") or "kg").lower() == "lb"
 
         def to_kg(w: float | Decimal | None) -> float | None:
@@ -955,6 +1083,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
             "exercises": [
                 {
                     "exercise_id": ex.id,
+                    "exercise_name": names.get(ex.id),
                     "sets": ex.sets,
                     "reps": ex.reps,
                     "reps_min": ex.reps_min,
@@ -974,7 +1103,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         }
 
     # 8. get_planned
-    @server.tool(
+    @tool(
         name="get_planned",
         description=(
             "See what openGym will open on upcoming days "
@@ -1071,7 +1200,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         return {"days": days, "schedule": schedule_list}
 
     # 9. plan_session
-    @server.tool(
+    @tool(
         name="plan_session",
         description=(
             "Plan a dated workout session with explicit exercises, sets, reps, and weights. "
@@ -1104,6 +1233,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         new_routine_id = make_uid()
 
         def plan_mutator(state: dict[str, Any]) -> dict[str, Any]:
+            _require_known_exercises(exercises, state, settings)
             day_plan = state.setdefault("dayPlan", {})
             existing = day_plan.get(iso_date)
 
@@ -1168,7 +1298,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         }
 
     # 10. update_routine
-    @server.tool(
+    @tool(
         name="update_routine",
         description="Update an existing routine definition (name, exercises, progression).",
         annotations=WRITE,
@@ -1204,6 +1334,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
             )
 
             if changes.exercises is not None:
+                _require_known_exercises(changes.exercises, state, settings)
                 specs = [_build_exercise_spec(e) for e in changes.exercises]
                 routine_spec = RoutineSpec(
                     id=routine_id,
@@ -1238,7 +1369,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         return {"status": "updated", "routine_id": routine_id}
 
     # 11. schedule_week
-    @server.tool(
+    @tool(
         name="schedule_week",
         description=(
             "Set the weekly routine schedule mapping weekdays ('mon'..'sun' or 0..6) to "
@@ -1330,9 +1461,12 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         return {"status": "scheduled", "updated_week": normalized_schedule}
 
     # 12. delete_planned
-    @server.tool(
+    @tool(
         name="delete_planned",
-        description="Delete a planned workout for a specific date (removes from dayPlan).",
+        description=(
+            "Delete the planned workout of a date. On a day of the weekly schedule its routine "
+            "then opens instead (see `opens`); a second call makes that date a rest day."
+        ),
         annotations=DESTRUCTIVE,
     )
     @fit_audited
@@ -1343,9 +1477,10 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         subject = get_subject(settings)
         client, _ = _get_client_for_subject(subject, settings, store)
         was_rest = False
+        opens: list[str] = []
 
         def delete_mutator(state: dict[str, Any]) -> dict[str, Any]:
-            nonlocal was_rest
+            nonlocal was_rest, opens
             day_plan = state.setdefault("dayPlan", {})
             if day_plan.get(iso_date) == "rest":
                 was_rest = True
@@ -1390,6 +1525,8 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
                     )
                 )
             ]
+            names = {r.id: r.name for r in read_routines(state)}
+            opens = [names[i] for i in _effective_routine_ids(state, iso_date, today_iso)]
             return state
 
         try:
@@ -1404,14 +1541,16 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
                 "date": iso_date,
                 "message": f"{iso_date} is a rest day; override preserved.",
             }
-        return {"status": "deleted", "date": iso_date}
+        return {"status": "deleted", "date": iso_date, "opens": opens or "rest"}
 
     # 13. log_session
-    @server.tool(
+    @tool(
         name="log_session",
         description=(
             "Log a completed workout session directly into openGym for sessions the user tells "
-            "the assistant about instead of logging in the app."
+            "the assistant about instead of logging in the app. Needs the reps that were "
+            "really done; ask the user when they did not say. The same sets on the same day "
+            "are logged once, so a call that failed can be repeated."
         ),
         annotations=WRITE,
     )
@@ -1420,6 +1559,7 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         date: str,
         exercises: list[PlanExercise],
         notes: str | None = None,
+        name: str | None = None,
     ) -> dict[str, Any]:
         target_date = _validate_date(date, settings.tz)
         if not exercises:
@@ -1428,77 +1568,75 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
             raise ToolError("At most 30 exercises can be logged in a session.")
         if notes and len(notes) > 500:
             raise ToolError("Notes must be at most 500 characters.")
+        if name and len(name.strip()) > 80:
+            raise ToolError("Session name must be at most 80 characters.")
+        days_ago = (dt.datetime.now(settings.tz).date() - target_date).days
+        if days_ago < 0:
+            raise ToolError("A session in the future cannot be logged; use plan_session.")
+        performed = [(ex, _performed_sets(ex)) for ex in exercises]
 
         subject = get_subject(settings)
         client, _ = _get_client_for_subject(subject, settings, store)
         iso_date = target_date.isoformat()
         workout_id = make_uid()
+        start, end = _session_times(target_date, settings.tz)
+        status = "logged"
 
         def log_mutator(state: dict[str, Any]) -> dict[str, Any]:
+            nonlocal workout_id, status
+            _require_known_exercises(exercises, state, settings)
             workouts = state.setdefault("workouts", [])
-            # Idempotency check: skip append if workout_id already exists in document
-            if any(isinstance(w, dict) and w.get("id") == workout_id for w in workouts):
-                return state
-
             unit = str(state.get("unit") or "kg").lower()
             entries: list[dict[str, Any]] = []
 
-            for ex in exercises:
-                ex_id = ex.exercise_id
-                raw_sets = ex.sets if isinstance(ex.sets, list) else []
+            for ex, sets in performed:
                 built_sets: list[dict[str, Any]] = []
+                for done_set in sets:
+                    w_kg = Decimal(str(done_set.weight_kg or 0.0))
+                    row: dict[str, Any] = {
+                        "w": float(
+                            (w_kg / LB_TO_KG).quantize(Decimal("0.1"))
+                            if unit == "lb"
+                            else w_kg.quantize(Decimal("0.01"))
+                        ),
+                        "r": done_set.reps,
+                        "done": True,
+                        "phase": "warmup" if done_set.warmup else "work",
+                    }
+                    if done_set.rir is not None:
+                        row["rir"] = float(done_set.rir)
+                    if done_set.rpe is not None:
+                        row["rpe"] = float(done_set.rpe)
+                    built_sets.append(row)
 
-                if raw_sets:
-                    for s in raw_sets:
-                        w_kg = float(s.weight_kg or 0.0)
-                        if unit == "lb":
-                            w_val = float((Decimal(str(w_kg)) / LB_TO_KG).quantize(Decimal("0.1")))
-                        else:
-                            w_val = float(Decimal(str(w_kg)).quantize(Decimal("0.1")))
-                        reps_val = 0 if s.reps == "max" else int(s.reps)
-                        rir = float(s.rir) if s.rir is not None else None
-                        built_sets.append(
-                            {
-                                "w": w_val,
-                                "r": reps_val,
-                                "done": True,
-                                "rir": rir,
-                                "warm": s.warmup,
-                            }
-                        )
-                else:
-                    cnt = int(ex.sets) if isinstance(ex.sets, int) else 3
-                    w_kg = float(ex.weight_kg or 0.0)
-                    if unit == "lb":
-                        w_val = float((Decimal(str(w_kg)) / LB_TO_KG).quantize(Decimal("0.1")))
-                    else:
-                        w_val = float(Decimal(str(w_kg)).quantize(Decimal("0.1")))
-                    reps_val = int(ex.reps) if isinstance(ex.reps, int) else 10
-                    for _ in range(cnt):
-                        built_sets.append(
-                            {
-                                "w": w_val,
-                                "r": reps_val,
-                                "done": True,
-                                "rir": None,
-                                "warm": False,
-                            }
-                        )
-
-                ex_entry: dict[str, Any] = {"id": ex_id, "sets": built_sets}
+                ex_entry: dict[str, Any] = {"id": ex.exercise_id, "sets": built_sets}
                 note_val = ex.note or ex.notes
                 if note_val:
                     ex_entry["note"] = note_val.strip()
                 entries.append(ex_entry)
 
-            workout_entry = {
+            # A write whose answer got lost is repeated by the caller; log it once.
+            for w in workouts:
+                if w.get("d") == iso_date and _done_sets(w.get("entries")) == _done_sets(entries):
+                    workout_id, status = w.get("id"), "already_logged"
+                    return state
+
+            workout: dict[str, Any] = {
                 "id": workout_id,
                 "d": iso_date,
+                "start": start,
+                "end": end,
+                "name": (name or "").strip() or "Workout",
+                "routineIds": [],
                 "entries": entries,
-                "notes": notes.strip() if notes else None,
                 "_ts": int(time.time() * 1000),
             }
-            workouts.append(workout_entry)
+            if notes and notes.strip():
+                workout["note"] = notes.strip()
+            # For openGym the last workout in the list is "last time", whatever its date: out of
+            # order, a session logged late would set the weights of the next one.
+            workouts.append(workout)
+            workouts.sort(key=lambda w: (w.get("d") or "", w.get("start") or 0))
             return state
 
         try:
@@ -1507,9 +1645,12 @@ def register_fit_tools(server: MCPServer, settings: FitSettings, store: FitStore
         except (OpenGymAuthError, OpenGymError) as exc:
             _raise_opengym_error(exc)
 
-        return {
-            "status": "logged",
+        result = {
+            "status": status,
             "workout_id": workout_id,
             "date": iso_date,
             "exercises_count": len(exercises),
         }
+        if days_ago > 60:
+            result["warning"] = f"logged {days_ago} days ago: check that the year is right"
+        return result

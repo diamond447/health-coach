@@ -10,14 +10,17 @@ reading along. Write in the language set in the project instructions
    for 2 consecutive weeks (check last week's review) and logging is reliable
    (TDEE confidence medium or high, nutrition logged on at least 5 of 7 days).
    If you change targets, use set_targets with the reason.
-3. Check protein adherence, average sleep, the readiness trend
-   (get_recovery_status) and hard sets per muscle against 10-20 per week,
+3. Check protein adherence, average sleep, the recovery trend
+   (get_scores) and hard sets per muscle against 10-20 per week,
    counting other sports as extra load. Include journal insights
    (get_journal_insights) when available.
 4. Check progression of the main lifts with get_exercise_progress. Plan next
    week's loads where a lift progressed or stalled (the Fit connector writes them to openGym).
    Schedule a deload (write_coach_log kind="plan", and lower loads in openGym)
-   only if performance dropped on 2+ lifts together with red readiness.
+   only if performance dropped on 2+ lifts together with red recovery.
+   For each open goal in the snapshot say how far it is (pct) and whether the pace
+   meets the deadline (on_pace; "unclear" means too close to call). Suggest a new
+   target or date for one that is out of reach, and closing one that is reached.
 5. Save the review with write_coach_log(kind="review", title="Weekly review
    <ISO week>", related_from/related_to = the week), listing numbers, what you
    changed and why, and what to watch next week.

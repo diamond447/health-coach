@@ -1,6 +1,7 @@
 """Command line entry point: `health-coach <command>`."""
 
 import logging
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -58,6 +59,17 @@ def web() -> None:
     from health_coach.web.server import run
 
     run()
+
+
+@app.command("export")
+def export_cmd(
+    directory: Annotated[Path, typer.Argument(help="Created if missing; older files replaced")],
+) -> None:
+    """Write your data as CSV files into DIRECTORY."""
+    from health_coach.db.export import export_csv
+
+    for name, rows in export_csv(directory).items():
+        typer.echo(f"{name}.csv: {rows} rows")
 
 
 @db_app.command("upgrade")

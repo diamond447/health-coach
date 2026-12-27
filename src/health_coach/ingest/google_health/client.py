@@ -78,16 +78,18 @@ class GoogleHealthClient:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _headers(self) -> dict[str, str]:
-        token = oauth.access_token(self._engine, self._settings, self._transport)
-        return {"Authorization": f"Bearer {token}"}
+    def _token(self, rejected: str | None = None) -> str:
+        return oauth.access_token(self._engine, self._settings, self._transport, rejected)
 
     @retrying
     def _send(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
-        response = self._http.request(method, url, headers=self._headers(), **kwargs)
+        token = self._token()
+        headers = {"Authorization": f"Bearer {token}"}
+        response = self._http.request(method, url, headers=headers, **kwargs)
         if response.status_code == 401:
-            # Token revoked between refresh and use: retried once with a fresh token.
-            response = self._http.request(method, url, headers=self._headers(), **kwargs)
+            # Token revoked before it expired: retried once with a fresh token.
+            headers = {"Authorization": f"Bearer {self._token(rejected=token)}"}
+            response = self._http.request(method, url, headers=headers, **kwargs)
         response.raise_for_status()
         body: dict[str, Any] = response.json()
         return body
@@ -119,8 +121,9 @@ class GoogleHealthClient:
             pages.append(page)
             token = page.get("nextPageToken")
             if not token:
-                break
-        return {"pages": pages}
+                return {"pages": pages}
+        # Raw payloads and sleep are replaced per range: a cut-off answer would drop data.
+        raise RuntimeError(f"{spec.name} {start}..{end}: more than {MAX_PAGES} pages")
 
 
 def _civil(day: dt.date) -> dict[str, Any]:

@@ -81,7 +81,7 @@ services:
       HC_GOOGLE_REDIRECT_URI: ${HC_GOOGLE_REDIRECT_URI:-http://localhost:8765/callback}
       HC_GOOGLE_RAW_HEART_RATE: ${HC_GOOGLE_RAW_HEART_RATE:-false}
       HC_OPENGYM_URL: ${HC_OPENGYM_URL:-}
-      HC_OPENGYM_VERSION: ${HC_OPENGYM_VERSION:-1.4.1}
+      HC_OPENGYM_VERSION: ${HC_OPENGYM_VERSION:-1.4.5}
       HC_NTFY_URL: ${HC_NTFY_URL:-https://ntfy.sh}
       HC_NTFY_TOPIC: ${HC_NTFY_TOPIC:-}
       HC_NTFY_TOKEN: ${HC_NTFY_TOKEN:-}
@@ -154,7 +154,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     environment:
       FIT_OPENGYM_URL: ${FIT_OPENGYM_URL:-}
-      FIT_OPENGYM_VERSION: ${FIT_OPENGYM_VERSION:-1.4.1}
+      FIT_OPENGYM_VERSION: ${FIT_OPENGYM_VERSION:-1.4.5}
       FIT_DB_PATH: ${FIT_DB_PATH:-/data/fit.db}
       FIT_TOKEN_KEY: ${FIT_TOKEN_KEY:-}
       FIT_PUBLIC_URL: ${FIT_PUBLIC_URL:-}

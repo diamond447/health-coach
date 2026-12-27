@@ -79,11 +79,11 @@ All tools produce compact outputs, round kilogram loads according to app convent
 | `get_routines()` | READ | Lists all routine templates configured in the user's openGym account. |
 | `get_routine(routine_id)` | READ | Fetches full configuration of a specific routine (exercises, sets, rep ranges, target weights, pyramid targets, rest periods). |
 | `get_planned(days=14)` | READ | Displays upcoming scheduled routines and rest days resolved from `dayPlan` and recurring `week` rules. |
-| `plan_session(date, name, exercises, replace=false)` | WRITE | Creates or updates a dated workout in openGym with explicit sets, reps, and weights. Preserves weights against auto-progression. |
+| `plan_session(date, name, exercises, replace=false)` | WRITE | Creates or updates a dated workout in openGym with explicit working sets, reps, and weights (openGym adds warm-ups itself). Preserves weights against auto-progression. |
 | `update_routine(routine_id, changes)` | WRITE | Modifies routine metadata, notes, or exercise specifications. |
 | `schedule_week(schedule)` | WRITE | Updates recurring weekly routine assignments (`{mon: routine_id, wed: null}`). |
-| `delete_planned(date)` | DESTRUCTIVE | Removes a dated session from `dayPlan` or marks recurring days as rest. |
-| `log_session(date, exercises, notes?)` | WRITE | Logs a completed workout session directly into openGym history. |
+| `delete_planned(date)` | DESTRUCTIVE | Removes a dated session from `dayPlan`; `opens` in the answer names the weekly routine that takes its place. On a day that has only the weekly routine it marks a rest day. |
+| `log_session(date, exercises, notes?, name?)` | WRITE | Logs a completed workout session into openGym history, in date order. The same sets on the same day are logged once. |
 
 ---
 

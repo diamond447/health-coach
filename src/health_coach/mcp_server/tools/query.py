@@ -30,10 +30,9 @@ def query_sql(
 ) -> dict[str, Any]:
     """Run a read-only SQL query against the health database.
 
-    Use it for anything the analytics tools do not cover. Prefer the v_* views
-    (call get_schema first). Only one SELECT/WITH statement; 5 s timeout; secrets,
-    raw payloads and the audit log are not readable. Aggregate in SQL instead of
-    pulling many rows.
+    For anything the other tools do not cover: single days and weight are in v_daily and
+    v_weight_trend, past targets in targets, the exercise catalogue in exercises. Call
+    get_schema first. 5 s timeout; aggregate in SQL instead of pulling many rows.
     """
     try:
         statement = check_sql(sql)

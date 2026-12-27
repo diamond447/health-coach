@@ -1,12 +1,15 @@
-import { formatTime } from "../helpers";
+import { formatSyncTime } from "../helpers";
 
 interface OfflineBannerProps {
   asOf?: string | null;
+  /** Nothing is saved for this screen either. */
+  failed?: boolean;
 }
 
-export function OfflineBanner({ asOf }: OfflineBannerProps) {
-  const time = asOf ? formatTime(asOf) : null;
-  const label = time ? `Offline – data z ${time}` : "Offline – zobrazena uložená data";
+export function OfflineBanner({ asOf, failed }: OfflineBannerProps) {
+  const time = asOf ? formatSyncTime(asOf) : null;
+  let label = time ? `Offline – data z hodinek ${time}` : "Offline – zobrazena uložená data";
+  if (failed) label = "Data se nepodařilo načíst";
 
   return (
     <div

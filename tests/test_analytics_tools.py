@@ -134,6 +134,7 @@ async def test_get_nutrition_summary(owner: Engine) -> None:
     assert len(res["top_foods"]["rows"]) == 3
     assert res["micros"] is None
     assert res["micros_coverage"] is None
+    assert res["logged"] is None
 
     # Single day query includes micros and micros_coverage
     res_single = await call(
@@ -149,18 +150,22 @@ async def test_get_nutrition_summary(owner: Engine) -> None:
     assert potassium["reference"] == 2000.0
     assert potassium["kind"] == "target"
     assert potassium["pct"] == 25
+    logged = res_single["logged"]
+    assert logged["columns"] == ["id", "meal", "description", "grams", "kcal", "protein_g"]
+    assert [row[2] for row in logged["rows"]] == ["oats", "chicken", "salmon"]
 
 
 # --- Recovery readiness tests ---------------------------------------------------------
 
 
 async def test_recovery_status_unknown(owner: Engine) -> None:
-    res = await call("get_recovery_status")
-    assert res["readiness"] == "unknown"
-    assert "no data available" in res["reasons"]
+    day = today().isoformat()
+    res = await call("get_scores", {"start": day, "end": day})
+    assert res["rows"] == []
+    assert res["context"]["notes"] == []
 
 
-async def test_recovery_status_green_and_missing_hrv(owner: Engine) -> None:
+async def test_recovery_status_without_hrv(owner: Engine) -> None:
     day = today()
     with owner.begin() as conn:
         # Seed 35 days of baseline so baseline view produces means and non-zero SDs
@@ -192,13 +197,12 @@ async def test_recovery_status_green_and_missing_hrv(owner: Engine) -> None:
                 {"d": d},
             )
 
-    res = await call("get_recovery_status", {"date": day.isoformat()})
-    assert res["readiness"] == "green"
-    assert "hrv_z" in res["missing"]
-    assert res["reasons"] == []
+    res = (await call("get_scores", {"start": day.isoformat()}))["context"]
+    assert res["notes"] == []
+    assert res["vitals"]["hrv_rmssd_ms"] is None
 
 
-async def test_recovery_status_amber_and_red(owner: Engine) -> None:
+async def test_recovery_status_is_the_score_of_the_web(owner: Engine) -> None:
     day = today()
     with owner.begin() as conn:
         for i in range(36):
@@ -231,15 +235,33 @@ async def test_recovery_status_amber_and_red(owner: Engine) -> None:
                 {"d": d, "eng": 1 if is_today else 4, "sor": 5 if is_today else 2},
             )
 
-    # Today has sleep < 360, hrv_z <= -1.5, soreness=5 with energy=1 -> red!
-    res = await call("get_recovery_status", {"date": day.isoformat()})
-    assert res["readiness"] == "red"
-    assert len(res["reasons"]) >= 2
+        conn.execute(
+            text(
+                "INSERT INTO daily_scores (local_date, recovery, recovery_components, flags, "
+                "algo_version) VALUES (:d, 71, "
+                """'[{"signal": "hrv", "z": -2.4, "points": -17, "value": 35, "weight": 0.5}]', """
+                "'{}', 1)"
+            ),
+            {"d": day},
+        )
 
-    # Context snapshot also surfaces red flag and reasons
+    # The score the web shows, and beside it what it does not know.
+    scores = await call("get_scores", {"start": day.isoformat()})
+    row = dict(zip(scores["columns"], scores["rows"][0], strict=True))
+    assert (row["recovery"], row["recovery_zone"]) == (71, "green")
+    res = scores["context"]
+    assert "context" not in await call("get_scores")
+    assert any("soreness" in note for note in res["notes"])
+    assert any("Slept" in note for note in res["notes"])
+
     snap = await call("get_context_snapshot")
-    assert snap["recovery_today"]["flag"] == "red"
-    assert len(snap["recovery_today"]["reasons"]) >= 2
+    assert snap["recovery_today"]["zone"] == snap["scores_today"]["recovery_zone"] == "green"
+    assert snap["recovery_today"]["notes"] == res["notes"]
+    # The z of the score, not another one computed beside it
+    assert "HRV below the usual range (z -2.4)" in res["notes"]
+    assert snap["recovery_today"]["points"] == {"hrv": -17}
+    last = dict(zip(snap["last_7_days"]["columns"], snap["last_7_days"]["rows"][-1], strict=True))
+    assert last["recovery"] == 71
 
 
 # --- Sleep analysis test --------------------------------------------------------------
@@ -272,7 +294,7 @@ async def test_get_sleep_analysis(owner: Engine) -> None:
     )
     assert len(res["nights"]["rows"]) == 14
     assert res["averages"]["duration_min"] is not None
-    assert res["sleep_debt_min"] > 0
+    assert res["total_shortfall_min"] > 0
     assert len(res["worst_nights"]) == 3
     # Worst nights should be the lowest durations
     assert res["worst_nights"][0]["duration_min"] == 320
@@ -337,6 +359,10 @@ async def test_training_load_and_exercise_progress(owner: Engine) -> None:
     )
     assert len(load["weeks"]) >= 2
     assert any(w["strength_sessions"] >= 1 for w in load["weeks"])
+    # A range that ends inside a week still has the whole week in every number
+    monday = day - dt.timedelta(days=7 + day.weekday())
+    part = await call("get_training_load", {"start": monday.isoformat(), "end": monday.isoformat()})
+    assert [(w["hard_sets"], w["muscles"]["chest"]) for w in part["weeks"]] == [(1, 1.0)]
 
     # get_exercise_progress with exact name
     prog = await call("get_exercise_progress", {"exercise": "Barbell Bench Press"})
@@ -347,7 +373,35 @@ async def test_training_load_and_exercise_progress(owner: Engine) -> None:
     assert prog["e1rm_trend_kg_per_week"] > 0
     assert len(prog["prs_in_range"]) >= 1
 
+    # A heavy single before the range is a record too, though its e1RM is lower
+    with owner.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO strength_sets (session_id, external_id, exercise_id, set_no, "
+                "reps, weight_kg, rir, is_warmup) VALUES (1, 'single', '101', 2, 1, 95, 0, false)"
+            )
+        )
+    prog = await call(
+        "get_exercise_progress",
+        {"exercise": "Barbell Bench Press", "start": (day - dt.timedelta(days=7)).isoformat()},
+    )
+    assert [p["type"] for p in prog["prs_in_range"]] == ["e1rm", "e1rm"]
+
+    # Only one of the bench presses in the catalogue was ever trained, not even the one
+    # called just that
+    with owner.begin() as conn:
+        conn.execute(text("INSERT INTO exercises (id, name) VALUES ('103', 'bench press')"))
+    prog = await call("get_exercise_progress", {"exercise": "Bench press"})
+    assert prog["exercise_id"] == "101"
+
     # Ambiguous exercise resolution error
+    with owner.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO strength_sets (session_id, external_id, exercise_id, set_no, "
+                "reps, weight_kg, rir, is_warmup) VALUES (1, 'incl', '102', 1, 8, 60, 2, false)"
+            )
+        )
     err = await call_error("get_exercise_progress", {"exercise": "Bench"})
     assert "ambiguous" in err
     assert "Barbell Bench Press" in err
@@ -355,7 +409,7 @@ async def test_training_load_and_exercise_progress(owner: Engine) -> None:
     # get_personal_records
     pr = await call("get_personal_records", {"exercise": "101"})
     assert len(pr["rows"]) == 1
-    assert pr["rows"][0][2] == 90.0  # best_weight_kg
+    assert pr["rows"][0][2] == 95.0  # best_weight_kg
 
 
 # --- Compare periods test -------------------------------------------------------------
@@ -371,6 +425,13 @@ async def test_compare_periods(owner: Engine) -> None:
                 text("INSERT INTO daily_activity (local_date, steps) VALUES (:d, :steps)"),
                 {"d": d, "steps": steps},
             )
+            conn.execute(
+                text(
+                    "INSERT INTO daily_scores (local_date, recovery, strain, flags, algo_version) "
+                    "VALUES (:d, :r, 10, '{}', 1)"
+                ),
+                {"d": d, "r": 50 if i < 7 else 60},
+            )
 
     p_a_start = day - dt.timedelta(days=13)
     p_a_end = day - dt.timedelta(days=7)
@@ -380,14 +441,14 @@ async def test_compare_periods(owner: Engine) -> None:
     res = await call(
         "compare_periods",
         {
-            "metrics": ["steps"],
+            "metrics": ["steps", "recovery", "strain"],
             "a_start": p_a_start.isoformat(),
             "a_end": p_a_end.isoformat(),
             "b_start": p_b_start.isoformat(),
             "b_end": p_b_end.isoformat(),
         },
     )
-    assert len(res["rows"]) == 1
+    assert [r[1:3] + r[5:] for r in res["rows"][1:]] == [[50, 60, 7, 7], [10, 10, 7, 6]]
     # steps row: metric, mean_a, mean_b, absolute_change, percent_change, days_a, days_b
     assert res["rows"][0][0] == "steps"
     assert res["rows"][0][1] == 8000.0

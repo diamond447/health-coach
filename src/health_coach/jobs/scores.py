@@ -217,7 +217,7 @@ def _load_sleep(
     d13: dt.date,
     tz: ZoneInfo,
     base_need: int,
-    is_today: bool,
+    with_plan: bool,
 ) -> _SleepContext:
     main_sleep = conn.execute(
         text(
@@ -253,7 +253,8 @@ def _load_sleep(
     # Use DISTINCT ON (local_date) so a date with two main sessions counts once (longest)
     debt_rows = conn.execute(
         text(
-            "SELECT DISTINCT ON (s.local_date) s.local_date, s.duration_min, d.sleep_need_min "
+            "SELECT DISTINCT ON (s.local_date) s.local_date, s.duration_min, "
+            "       d.sleep_need_min - coalesce(d.sleep_debt_min, 0) AS own_need_min "
             "FROM sleep_sessions s "
             "LEFT JOIN daily_scores d ON d.local_date = s.local_date "
             "WHERE s.local_date BETWEEN :d14 AND :d1 AND s.is_main "
@@ -265,7 +266,7 @@ def _load_sleep(
     debt_history = [
         SleepNightData(
             k=(day - r.local_date).days,
-            need=r.sleep_need_min,
+            need=r.own_need_min,
             actual=r.duration_min,
         )
         for r in debt_rows
@@ -301,7 +302,7 @@ def _load_sleep(
     today_naps = 0
     recent_effs: list[float] = []
     recent_wakes: list[dt.time] = []
-    if is_today:
+    if with_plan:
         today_naps = conn.execute(
             text(
                 "SELECT coalesce(sum(duration_min), 0) FROM sleep_sessions "
@@ -378,7 +379,7 @@ def _load_exercise(
     ex_rows = conn.execute(
         text(
             "SELECT id, activity_type, start_ts, end_ts, duration_min, avg_hr, max_hr "
-            "FROM exercise_sessions WHERE deleted_at IS NULL AND local_date = :d "
+            "FROM v_exercise WHERE local_date = :d "
             "ORDER BY start_ts"
         ),
         {"d": day},
@@ -417,8 +418,8 @@ def _load_strength(
     if st_session_ids:
         sets_rows = conn.execute(
             text(
-                "SELECT session_id, set_no, reps, weight_kg, rir, rpe, is_warmup "
-                "FROM strength_sets WHERE session_id = ANY(:ids) "
+                "SELECT session_id, set_no, rir, rpe, is_warmup, volume_kg "
+                "FROM v_strength_set WHERE session_id = ANY(:ids) "
                 "ORDER BY session_id, set_no"
             ),
             {"ids": st_session_ids},
@@ -426,11 +427,10 @@ def _load_strength(
         for s in sets_rows:
             st_sets_by_session.setdefault(s.session_id, []).append(
                 StrengthSetData(
-                    reps=float(s.reps) if s.reps is not None else None,
-                    weight_kg=float(s.weight_kg) if s.weight_kg is not None else None,
                     rir=float(s.rir) if s.rir is not None else None,
                     rpe=float(s.rpe) if s.rpe is not None else None,
                     is_warmup=bool(s.is_warmup),
+                    volume_kg=float(s.volume_kg),
                 )
             )
 
@@ -449,9 +449,9 @@ def _load_strength(
     hist_st_rows = conn.execute(
         text(
             "SELECT ss.id, ss.routine_name, ss.day_name, ss.start_ts, ss.end_ts, "
-            "       st.reps, st.weight_kg, st.rir, st.rpe, st.is_warmup "
+            "       st.rir, st.rpe, st.is_warmup, st.volume_kg "
             "FROM strength_sessions ss "
-            "JOIN strength_sets st ON st.session_id = ss.id "
+            "JOIN v_strength_set st ON st.session_id = ss.id "
             "WHERE ss.local_date BETWEEN :d30 AND :d1 "
             "ORDER BY ss.id, st.set_no"
         ),
@@ -470,11 +470,10 @@ def _load_strength(
             )
         hist_st_map[r.id].sets.append(
             StrengthSetData(
-                reps=float(r.reps) if r.reps is not None else None,
-                weight_kg=float(r.weight_kg) if r.weight_kg is not None else None,
                 rir=float(r.rir) if r.rir is not None else None,
                 rpe=float(r.rpe) if r.rpe is not None else None,
                 is_warmup=bool(r.is_warmup),
+                volume_kg=float(r.volume_kg),
             )
         )
 
@@ -502,7 +501,8 @@ def compute_scores(
             profile = load_profile(conn, settings)
     tz = settings.tz
     today = dt.datetime.now(tz).date()
-    is_today = day == today
+    # Yesterday too: a bedtime after midnight is still ahead when the date changes.
+    with_plan = day in (today, today - dt.timedelta(days=1))
     base_need = base_need_min if base_need_min is not None else settings.sleep_need_base_min
 
     prev_day = day - dt.timedelta(days=1)
@@ -513,7 +513,7 @@ def compute_scores(
 
     with engine.begin() as conn:
         vitals = _load_vitals(conn, day, prev_day, d30, d6)
-        sleep = _load_sleep(conn, day, prev_day, d14, d6, d13, tz, base_need, is_today)
+        sleep = _load_sleep(conn, day, prev_day, d14, d6, d13, tz, base_need, with_plan)
         minute_hr = _load_hr_minutes(conn, day, tz)
         exercise_sessions = _load_exercise(conn, day)
         strength_sessions, caps = _load_strength(conn, day, prev_day, d30)
@@ -536,7 +536,9 @@ def compute_scores(
 
         # Day strain calculation
         hr_max = float(profile.effective_hr_max(day.year))
-        has_strain_data = bool(minute_hr or strength_sessions)
+        has_strain_data = bool(
+            minute_hr or strength_sessions or any(ex.avg_hr for ex in exercise_sessions)
+        )
         if has_strain_data:
             strain_res = calculate_day_strain(
                 minute_hr=minute_hr,
@@ -551,7 +553,10 @@ def compute_scores(
             cardio_val: float | None = strain_res.cardio_load
             muscular_val: float | None = strain_res.muscular_load
             muscular_score_val: int | None = strain_res.muscular_score
-            zones_val: str | None = json.dumps(strain_res.zone_minutes)
+            zones_val: str | None = (
+                # A gym session without the band says nothing about the day's zones.
+                json.dumps(strain_res.zone_minutes) if minute_hr else None
+            )
             activities_val: str | None = json.dumps(strain_res.activities)
         else:
             strain_val = None
@@ -561,10 +566,11 @@ def compute_scores(
             zones_val = None
             activities_val = None
 
-        # Bedtime plan (tonight)
+        # Bedtime plan (the night after `day`)
         planned_bedtime = None
         planned_wake = None
-        if is_today:
+        need_tonight = None
+        if with_plan:
             extended_debt_history = list(sleep.debt_history)
             if sleep.actual_min is not None:
                 extended_debt_history = [
@@ -572,18 +578,23 @@ def compute_scores(
                     for n in sleep.debt_history
                 ]
                 extended_debt_history.insert(
-                    0, SleepNightData(k=1, need=sleep.sleep_need, actual=sleep.actual_min)
+                    0,
+                    SleepNightData(
+                        k=1, need=sleep.sleep_need - sleep.sleep_debt, actual=sleep.actual_min
+                    ),
                 )
 
-            debt_tonight = calculate_sleep_debt(extended_debt_history, base_need=base_need)
+            need_tonight = calculate_sleep_need(
+                base=base_need,
+                debt=calculate_sleep_debt(extended_debt_history, base_need=base_need),
+                prev_strain=strain_val,
+                prev_naps=sleep.today_naps,
+            )
 
             planned_bedtime, planned_wake = calculate_bedtime_plan(
                 today_date=day,
                 tz=tz,
-                base_need=base_need,
-                debt_with_last_night=debt_tonight,
-                today_strain=strain_val,
-                today_naps=sleep.today_naps,
+                need_tonight=need_tonight,
                 recent_efficiencies=sleep.recent_effs,
                 recent_wake_times=sleep.recent_wakes,
                 alarm_time=alarm_time,
@@ -593,6 +604,7 @@ def compute_scores(
         inputs_payload = {
             "rest_hr": vitals.rest_hr_anchor,
             "hr_max": hr_max,
+            "need_tonight_min": need_tonight,
             "baselines": {
                 "hrv": vitals.hrv_baseline,
                 "rhr": vitals.rhr_baseline,

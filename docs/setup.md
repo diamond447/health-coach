@@ -91,8 +91,8 @@ curl http://127.0.0.1:8080/healthz   # {"status":"ok",...}
    [`coach_instructions.md`](../src/health_coach/prompts/coach_instructions.md) into its
    instructions **after filling in the placeholders** (your height, starting weight,
    sports, current phase, calorie and protein targets, language).
-4. Optional: a weekly scheduled task that runs the `weekly_review` prompt.
-   See [weekly-review.md](weekly-review.md).
+4. Optional: scheduled tasks that run the `weekly_review` prompt every week and the
+   `morning_plan` prompt every morning. See [weekly-review.md](weekly-review.md).
 
 ## Stats app
 

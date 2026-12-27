@@ -63,9 +63,9 @@ NUTRIENTS: tuple[NutrientDef, ...] = (
     NutrientDef("folate", "Kyselina listová (B9)", "vitamíny", "µg", 200.0, "target"),
     NutrientDef("vitamin_b12", "Vitamín B12", "vitamíny", "µg", 2.5, "target"),
     # --- Ostatní --------------------------------------------------------------
-    # WHO (2015) Sugars intake for adults and children:
-    # < 10 % of 2000 kcal = 50 g (total sugars here)
-    NutrientDef("sugar", "Cukry", "ostatní", "g", 50.0, "limit"),
+    # Regulation (EU) No 1169/2011 Annex XIII Part B: 90 g. Both sources report total sugars,
+    # with those in fruit and milk; the 50 g of the WHO (2015) are for free sugars.
+    NutrientDef("sugar", "Cukry", "ostatní", "g", 90.0, "limit"),
     # Nordic / DGE / EFSA recommendations: saturated fat < 10 % of 2000 kcal = 22 g
     NutrientDef("saturated_fat", "Nasycené tuky", "ostatní", "g", 22.0, "limit"),
     # EFSA (2015) Scientific Opinion on the safety of caffeine: daily intake <= 400 mg

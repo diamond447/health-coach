@@ -94,14 +94,13 @@ def _decimal(value: Any, places: int) -> Decimal | None:
 
 
 def _active_minutes(dp: dict[str, Any]) -> int:
+    # Light minutes never count, not even on a day that has nothing else.
     levels = dp.get("activeMinutes", {}).get("activeMinutesRollupByActivityLevel", [])
-    if any(item.get("activityLevel") in ("MODERATE", "VIGOROUS") for item in levels):
-        return sum(
-            int(item.get("activeMinutesSum", 0))
-            for item in levels
-            if item.get("activityLevel") in ("MODERATE", "VIGOROUS")
-        )
-    return sum(int(item.get("activeMinutesSum", 0)) for item in levels)
+    return sum(
+        int(item.get("activeMinutesSum", 0))
+        for item in levels
+        if item.get("activityLevel") in ("MODERATE", "VIGOROUS")
+    )
 
 
 def _active_zone_minutes(dp: dict[str, Any]) -> int:
@@ -277,6 +276,63 @@ def _map_heart_rate(
     return len(rows)
 
 
+# Sleeps no further apart than this are one night with a long time awake in it.
+NIGHT_GAP = dt.timedelta(hours=2)
+_SUMMED = (
+    "duration_min",
+    "time_in_bed_min",
+    "minutes_deep",
+    "minutes_light",
+    "minutes_rem",
+    "minutes_awake",
+)
+
+
+def _join_nights(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Join the parts of an interrupted night into its main sleep.
+
+    Google ends a sleep after a long time awake and calls only the longest one of the day
+    main. The other part of the night then passed for a nap: the scores saw a night of three
+    hours, and the credit for the "nap" went to the night after."""
+    rows = sorted(rows, key=lambda r: r["start_ts"])
+    no_gap = dt.timedelta(0)
+    joined_ids: set[str] = set()
+    for main in [r for r in rows if r["is_main"]]:
+        if main["external_id"] in joined_ids:
+            continue
+        while part := next(
+            (
+                r
+                for r in rows
+                if r is not main
+                and r["local_date"] == main["local_date"]
+                # Not two records of the same hours, say from a phone and a watch.
+                and (
+                    no_gap <= r["start_ts"] - main["end_ts"] <= NIGHT_GAP
+                    or no_gap <= main["start_ts"] - r["end_ts"] <= NIGHT_GAP
+                )
+            ),
+            None,
+        ):
+            rows.remove(part)
+            joined_ids.add(part["external_id"])
+            first, second = sorted((main, part), key=lambda r: r["start_ts"])
+            gap = {"start_ts": first["end_ts"], "end_ts": second["start_ts"], "stage": "awake"}
+            gap_min = round((gap["end_ts"] - gap["start_ts"]).total_seconds() / 60)
+            joined = {
+                key: (main[key] or 0) + (part[key] or 0)
+                for key in _SUMMED
+                if main[key] is not None or part[key] is not None
+            }
+            joined["time_in_bed_min"] += gap_min
+            joined["minutes_awake"] = joined.get("minutes_awake", 0) + gap_min
+            joined["start_ts"] = first["start_ts"]
+            joined["end_ts"] = second["end_ts"]
+            joined["stages"] = first["stages"] + [gap] * (gap_min > 0) + second["stages"]
+            main.update(joined)
+    return rows
+
+
 def _map_sleep(
     conn: Connection,
     payload: dict[str, Any],
@@ -285,8 +341,7 @@ def _map_sleep(
     start: dt.date | None = None,
     end: dt.date | None = None,
 ) -> int:
-    seen_ids: list[str] = []
-    count = 0
+    rows: list[dict[str, Any]] = []
     for dp in _iter_points(payload, "dataPoints"):
         s = dp.get("sleep", {})
         interval = s.get("interval", {})
@@ -297,7 +352,6 @@ def _map_sleep(
         start_ts = _parse_iso(st)
         end_ts = _parse_iso(et)
         ext_id = dp.get("name") or f"sleep:{start_ts.isoformat()}"
-        seen_ids.append(ext_id)
         local_date = _civil_date(interval.get("civilEndTime"), end_ts, tz)
 
         summary = s.get("summary", {})
@@ -309,7 +363,6 @@ def _map_sleep(
         time_in_bed_min = (
             int(tib_val) if tib_val is not None else round((end_ts - start_ts).total_seconds() / 60)
         )
-        efficiency = round(duration_min * 100 / time_in_bed_min) if time_in_bed_min > 0 else None
 
         minutes_deep = minutes_light = minutes_rem = minutes_awake = None
         for stg in summary.get("stagesSummary", []):
@@ -334,6 +387,35 @@ def _map_sleep(
         else:
             is_main = True
 
+        rows.append(
+            {
+                "external_id": ext_id,
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "local_date": local_date,
+                "duration_min": duration_min,
+                "time_in_bed_min": time_in_bed_min,
+                "minutes_deep": minutes_deep,
+                "minutes_light": minutes_light,
+                "minutes_rem": minutes_rem,
+                "minutes_awake": minutes_awake,
+                "is_main": is_main,
+                "source": SOURCE,
+                "stages": [
+                    {
+                        "start_ts": _parse_iso(stg["startTime"]),
+                        "end_ts": _parse_iso(stg["endTime"]),
+                        "stage": stg.get("type", "").lower(),
+                    }
+                    for stg in s.get("stages", [])
+                ],
+            }
+        )
+
+    rows = _join_nights(rows)
+    for row in rows:
+        in_bed = row["time_in_bed_min"]
+        row["efficiency"] = round(row["duration_min"] * 100 / in_bed) if in_bed > 0 else None
         session_id = conn.execute(
             text(
                 "INSERT INTO sleep_sessions ("
@@ -371,37 +453,15 @@ def _map_sleep(
                 "       EXCLUDED.minutes_awake, EXCLUDED.is_main) "
                 "RETURNING id"
             ),
-            {
-                "external_id": ext_id,
-                "start_ts": start_ts,
-                "end_ts": end_ts,
-                "local_date": local_date,
-                "duration_min": duration_min,
-                "time_in_bed_min": time_in_bed_min,
-                "efficiency": efficiency,
-                "minutes_deep": minutes_deep,
-                "minutes_light": minutes_light,
-                "minutes_rem": minutes_rem,
-                "minutes_awake": minutes_awake,
-                "is_main": is_main,
-                "source": SOURCE,
-            },
+            row,
         ).scalar()
         if session_id is None:  # unchanged, so the upsert returned nothing
             session_id = conn.execute(
                 text("SELECT id FROM sleep_sessions WHERE source = :s AND external_id = :e"),
-                {"s": SOURCE, "e": ext_id},
+                {"s": SOURCE, "e": row["external_id"]},
             ).scalar_one()
 
-        stages = [
-            {
-                "session_id": session_id,
-                "start_ts": _parse_iso(stg["startTime"]),
-                "end_ts": _parse_iso(stg["endTime"]),
-                "stage": stg.get("type", "").lower(),
-            }
-            for stg in s.get("stages", [])
-        ]
+        stages = [{**stg, "session_id": session_id} for stg in row["stages"]]
         conn.execute(
             text(
                 "DELETE FROM sleep_stages WHERE session_id = :session_id "
@@ -421,8 +481,8 @@ def _map_sleep(
                 ),
                 stages,
             )
-        count += 1
 
+    seen_ids = [row["external_id"] for row in rows]
     if start is not None and end is not None:
         if seen_ids:
             conn.execute(
@@ -441,7 +501,7 @@ def _map_sleep(
                 ),
                 {"s": SOURCE, "start": start, "end": end},
             )
-    return count
+    return len(rows)
 
 
 def _map_exercise(
@@ -778,16 +838,13 @@ def _map_nutrition_log(
         if serving:
             amt = serving.get("amount")
             unit = str(serving.get("foodMeasurementUnitDisplayName", "")).lower()
-            if unit in ("g", "gram", "grams") and amt is not None:
+            if unit in ("g", "gram", "grams") and amt:
                 grams = Decimal(str(round(amt, 1)))
 
         food_micros_100g: dict[str, float] | None = None
-        if micros:
-            if grams and grams > 0:
-                m_ratio = 100.0 / float(grams)
-                food_micros_100g = {k: round(v * m_ratio, 8) for k, v in micros.items()}
-            else:
-                food_micros_100g = dict(micros)
+        if micros and grams:
+            m_ratio = 100.0 / float(grams)
+            food_micros_100g = {k: round(v * m_ratio, 8) for k, v in micros.items()}
 
         food_id = None
         food_ref = nl.get("food")
@@ -814,21 +871,19 @@ def _map_nutrition_log(
                         ),
                         {"micros_100g": json.dumps(food_micros_100g), "id": food_id},
                     )
-            else:
+            elif grams:
+                # Without a weight ("1 piece") the values per 100 g are unknown, so such a
+                # food stays out of the library until it is logged in grams.
                 food_name = (
                     food_obj.get("displayName") if isinstance(food_obj, dict) else None
                 ) or description
                 brand = food_obj.get("brand") if isinstance(food_obj, dict) else None
-                def_serving = grams or Decimal("100.0")
-                if grams and grams > 0:
-                    ratio = Decimal("100") / grams
-                    k100 = round(kcal * ratio, 1)
-                    p100 = round(protein * ratio, 1)
-                    c100 = round(carbs * ratio, 1)
-                    f100 = round(fat * ratio, 1)
-                    fib100 = round(fiber * ratio, 1) if fiber is not None else None
-                else:
-                    k100, p100, c100, f100, fib100 = kcal, protein, carbs, fat, fiber
+                ratio = Decimal("100") / grams
+                k100 = round(kcal * ratio, 1)
+                p100 = round(protein * ratio, 1)
+                c100 = round(carbs * ratio, 1)
+                f100 = round(fat * ratio, 1)
+                fib100 = round(fiber * ratio, 1) if fiber is not None else None
                 food_id = conn.execute(
                     text(
                         "INSERT INTO foods (name, brand, kcal_100g, protein_100g, carbs_100g, "
@@ -846,7 +901,7 @@ def _map_nutrition_log(
                         "c100": c100,
                         "f100": f100,
                         "fib100": fib100,
-                        "def_serving": def_serving,
+                        "def_serving": grams,
                         "ext_id": food_ext_id,
                         "micros_100g": json.dumps(food_micros_100g) if food_micros_100g else None,
                     },
@@ -1041,6 +1096,25 @@ def window(days_back: int, today: dt.date | None = None) -> tuple[dt.date, dt.da
     return today - dt.timedelta(days=days_back), today + dt.timedelta(days=1)
 
 
+# How far back a scheduled sync reaches on its own after an outage.
+CATCH_UP_DAYS = 90
+
+
+def catch_up(engine: Engine, spec: DataTypeSpec, start: dt.date) -> dt.date:
+    """The earlier of `start` and the day of the last good sync.
+
+    A grant revoked during a holiday, or a server that was off for a month, would otherwise
+    leave the days before the weekly window empty for good. The day before the last sync is
+    included, as in the regular runs: it was still filling up."""
+    tz = get_settings().tz
+    with engine.connect() as conn:
+        last = state.last_success(conn, SOURCE, spec.name)
+    if last is None:
+        return start  # never synced: `backfill` fetches the history
+    limit = dt.datetime.now(tz).date() - dt.timedelta(days=spec.backfill_days or CATCH_UP_DAYS)
+    return min(start, max(last.astimezone(tz).date() - dt.timedelta(days=1), limit))
+
+
 def backfill(
     fetcher: Fetcher,
     engine: Engine,
@@ -1082,15 +1156,41 @@ def backfill(
     return results
 
 
+# Foods first logged without a weight ("1 piece") used to be stored as if the serving
+# weighed 100 g. They are recognised by their values being those of such an entry.
+_WRONG_FOODS = """
+SELECT f.id FROM foods f
+WHERE f.source = 'google_health' AND f.default_serving_g = 100 AND EXISTS (
+    SELECT 1 FROM nutrition_entries e
+    WHERE e.food_id = f.id AND e.source = 'google_health' AND e.grams IS NULL
+      AND (e.kcal, e.protein_g, e.carbs_g, e.fat_g)
+        = (f.kcal_100g, f.protein_100g, f.carbs_100g, f.fat_100g)
+)
+"""
+
+
+def _drop_wrong_foods(conn: Connection) -> None:
+    """Log entries keep their own values and only lose the link; the replay brings a food
+    back with right values if it was also logged in grams."""
+    ids = conn.execute(text(_WRONG_FOODS)).scalars().all()
+    conn.execute(
+        text("UPDATE nutrition_entries SET food_id = NULL WHERE food_id = ANY(:ids)"), {"ids": ids}
+    )
+    conn.execute(text("DELETE FROM foods WHERE id = ANY(:ids)"), {"ids": ids})
+
+
 def remap(engine: Engine, data_types: Sequence[str] | None = None) -> dict[str, int]:
-    """Re-run mappers over stored raw payloads."""
+    """Re-run mappers over stored raw payloads, in the order they were fetched: ranges
+    overlap, and the last answer about a day is the right one."""
     tz = get_settings().tz
     counts: dict[str, int] = {}
     with engine.begin() as conn:
+        if not data_types or "nutrition-log" in data_types:
+            _drop_wrong_foods(conn)
         rows = conn.execute(
             text(
                 "SELECT data_type, range_start, range_end, payload FROM raw_payloads "
-                "WHERE source = :s ORDER BY data_type, range_start"
+                "WHERE source = :s ORDER BY data_type, fetched_at, range_start"
             ),
             {"s": SOURCE},
         ).all()

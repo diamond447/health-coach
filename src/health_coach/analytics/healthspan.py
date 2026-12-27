@@ -10,7 +10,7 @@ Literature references:
 1. Sleep regularity: Windred et al. 2024, SLEEP.
 2. Sleep duration: Cappuccio et al. 2010, Sleep.
 3. Moderate activity: Lee et al. 2022, Circulation.
-4. Vigorous activity: Lee et al. 2022, Circulation.
+4. Vigorous activity: the same study, counted together with moderate activity.
 5. Strength training: Momma et al. 2022, BJSM (J-shaped curve).
 6. Daily steps: Paluch et al. 2022, Lancet Public Health (under-60 curve).
 7. Resting heart rate: Zhang et al. 2016, CMAJ.
@@ -22,13 +22,12 @@ Zero database dependencies. Fully deterministic and testable.
 
 from __future__ import annotations
 
-import datetime as dt
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-ALGO_VERSION = 2
+ALGO_VERSION = 4
 
 # Gompertz rule of thumb: mortality doubles every ~8 years.
 GOMPERTZ_DOUBLING_YEARS = 8.0
@@ -38,10 +37,17 @@ GOMPERTZ_SCALE = GOMPERTZ_DOUBLING_YEARS / math.log(2.0)  # ~11.5415603
 FACTOR_YEARS_CLAMP_DEFAULT = (-3.0, 3.0)
 FACTOR_YEARS_CLAMP_BODY_FAT = (-1.5, 1.5)
 TOTAL_YEARS_CLAMP = (-10.0, 10.0)
-PACE_CLAMP = (0.5, 1.5)
 
 MIN_WEEKS_PER_FACTOR = 4
-MIN_WEEKS_FOR_PACE = 8
+
+# The change of the delta is read over a quarter. Each week averages the trailing 26, so
+# neighbouring weeks share almost all their data: a slope fitted through them ("pace of
+# aging", up to version 2) mostly measured rounding and noise. Simulated with an unchanged
+# lifestyle, the delta still moves by 0.3 years (standard deviation) in 13 weeks; a change
+# under 2.6 times that is not told apart from noise.
+CHANGE_WEEKS = 13
+CLEAR_CHANGE_YEARS = 0.8
+MIN_FACTORS_FOR_CHANGE = 4
 
 # 1. Sleep regularity anchors (Windred et al. 2024, SLEEP)
 # consistency score 0-100 (daily_scores.sleep_consistency mean)
@@ -62,22 +68,13 @@ ANCHORS_SLEEP_DURATION: list[tuple[float, float]] = [
     (10.0, 1.30),
 ]
 
-# 3. Moderate activity anchors (Lee et al. 2022, Circulation)
-# minutes per week in HR zones 1-3 (daily_scores.zone_minutes Z1-Z3, weekly mean)
-ANCHORS_MODERATE_ACTIVITY: list[tuple[float, float]] = [
+# 3. and 4. Cardio anchors (Lee et al. 2022, Circulation)
+# moderate minutes per week: zones 1-3 plus twice zones 4-5 (daily_scores.zone_minutes)
+ANCHORS_CARDIO: list[tuple[float, float]] = [
     (0.0, 1.25),
     (75.0, 1.00),
     (150.0, 0.85),
     (300.0, 0.78),
-]
-
-# 4. Vigorous activity anchors (Lee et al. 2022, Circulation)
-# minutes per week in HR zones 4-5 (daily_scores.zone_minutes Z4-Z5, weekly mean)
-ANCHORS_VIGOROUS_ACTIVITY: list[tuple[float, float]] = [
-    (0.0, 1.05),
-    (20.0, 1.00),
-    (75.0, 0.85),
-    (150.0, 0.80),
 ]
 
 # 5. Strength training anchors (Momma et al. 2022, BJSM: J-shape)
@@ -182,6 +179,7 @@ class FactorResult:
     hr: float | None
     years: float | None
     has_data: bool
+    counted_in: str | None = None  # key of the factor whose years include this one
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -193,13 +191,13 @@ class FactorResult:
             "hr": round(self.hr, 3) if self.hr is not None else None,
             "years": round(self.years, 1) if self.years is not None else None,
             "has_data": self.has_data,
+            "counted_in": self.counted_in,
         }
 
 
 @dataclass(frozen=True)
 class HealthspanResult:
     delta_years: float | None
-    pace: float | None
     age: int | None
     biological_age: float | None
     factors: list[FactorResult]
@@ -209,7 +207,6 @@ class HealthspanResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "delta_years": round(self.delta_years, 1) if self.delta_years is not None else None,
-            "pace": round(self.pace, 2) if self.pace is not None else None,
             "age": self.age,
             "biological_age": (
                 round(self.biological_age, 1) if self.biological_age is not None else None
@@ -283,63 +280,44 @@ def sleep_duration_factor(value: float | None, weeks_count: int = 4) -> FactorRe
     )
 
 
-def moderate_activity_factor(value: float | None, weeks_count: int = 4) -> FactorResult:
-    """Factor 3: Moderate activity, minutes per week in HR zones 1-3 (Lee et al. 2022, Circulation).
+def cardio_factors(
+    moderate: float | None, vigorous: float | None, weeks_count: int = 4
+) -> tuple[FactorResult, FactorResult]:
+    """Factors 3 and 4: cardio, minutes per week in HR zones 1-3 and 4-5 (Lee et al. 2022).
 
-    daily_scores.zone_minutes Z1-Z3, weekly mean over trailing 26 weeks.
+    Shown as two factors but counted once: the guidelines and the study treat a vigorous
+    minute as two moderate ones, and the benefit of 150 moderate or 75 vigorous minutes is
+    the same one, not two that add up. The years of both are in the first of them.
     """
-    if value is None or weeks_count < MIN_WEEKS_PER_FACTOR:
-        return FactorResult(
+    has_data = moderate is not None and vigorous is not None
+    has_data = has_data and weeks_count >= MIN_WEEKS_PER_FACTOR
+    hr: float | None = None
+    years: float | None = None
+    if has_data:
+        hr = interpolate_log_hr((moderate or 0.0) + 2.0 * (vigorous or 0.0), ANCHORS_CARDIO)
+        years = hr_to_years(hr, FACTOR_YEARS_CLAMP_DEFAULT)
+    return (
+        FactorResult(
             key="moderate_activity",
             name="Minuty v zónách 1\u20133",
-            value=None,
+            value=moderate if has_data else None,
             unit="min/týden",
             goal="≥ 150 min",
-            hr=None,
-            years=None,
-            has_data=False,
-        )
-    hr = interpolate_log_hr(value, ANCHORS_MODERATE_ACTIVITY)
-    years = hr_to_years(hr, FACTOR_YEARS_CLAMP_DEFAULT)
-    return FactorResult(
-        key="moderate_activity",
-        name="Minuty v zónách 1\u20133",
-        value=round(value, 1),
-        unit="min/týden",
-        goal="≥ 150 min",
-        hr=round(hr, 3),
-        years=round(years, 1),
-        has_data=True,
-    )
-
-
-def vigorous_activity_factor(value: float | None, weeks_count: int = 4) -> FactorResult:
-    """Factor 4: Vigorous activity, minutes per week in zones 4-5 (Lee et al. 2022, Circulation).
-
-    daily_scores.zone_minutes Z4-Z5, weekly mean over trailing 26 weeks.
-    """
-    if value is None or weeks_count < MIN_WEEKS_PER_FACTOR:
-        return FactorResult(
+            hr=hr,
+            years=years,
+            has_data=has_data,
+        ),
+        FactorResult(
             key="vigorous_activity",
             name="Minuty v zónách 4\u20135",
-            value=None,
+            value=vigorous if has_data else None,
             unit="min/týden",
             goal="≥ 75 min",
             hr=None,
             years=None,
-            has_data=False,
-        )
-    hr = interpolate_log_hr(value, ANCHORS_VIGOROUS_ACTIVITY)
-    years = hr_to_years(hr, FACTOR_YEARS_CLAMP_DEFAULT)
-    return FactorResult(
-        key="vigorous_activity",
-        name="Minuty v zónách 4\u20135",
-        value=round(value, 1),
-        unit="min/týden",
-        goal="≥ 75 min",
-        hr=round(hr, 3),
-        years=round(years, 1),
-        has_data=True,
+            has_data=has_data,
+            counted_in="moderate_activity",
+        ),
     )
 
 
@@ -510,7 +488,7 @@ def body_composition_factor(
     if value is None:
         return FactorResult(
             key="body_composition",
-            name="Podíl svalové hmoty",
+            name="Podíl tělesného tuku",
             value=None,
             unit="%",
             goal="podle věku",
@@ -535,7 +513,7 @@ def body_composition_factor(
 
     return FactorResult(
         key="body_composition",
-        name="Podíl svalové hmoty",
+        name="Podíl tělesného tuku",
         value=round(value, 1),
         unit="%",
         goal="podle věku",
@@ -545,64 +523,43 @@ def body_composition_factor(
     )
 
 
-# --- Pace of Aging --------------------------------------------------------------------
+# --- Change Over a Quarter ------------------------------------------------------------
 
 
-def calculate_pace_of_aging(
-    series: Sequence[float] | Sequence[tuple[dt.date, float]],
-) -> float | None:
-    """Calculate pace of aging over weekly biological age deltas.
+@dataclass(frozen=True)
+class HealthspanChange:
+    """How the biological age delta moved over CHANGE_WEEKS."""
 
-    pace = 1 + slope of delta years per calendar year (least squares over weekly values),
-    clamped to [0.5, 1.5]; returns None with fewer than 8 weekly values.
+    years: float
+    clear: bool  # False: small enough to be day-to-day noise
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"weeks": CHANGE_WEEKS, "years": self.years, "clear": self.clear}
+
+
+def _years_by_factor(factors: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    return {
+        f["key"]: float(f["years"])
+        for f in factors
+        if f.get("has_data") and f.get("years") is not None
+    }
+
+
+def change_over_quarter(
+    now: Sequence[Mapping[str, Any]], before: Sequence[Mapping[str, Any]]
+) -> HealthspanChange | None:
+    """Difference between two stored factor lists (healthspan_weekly.factors), CHANGE_WEEKS apart.
+
+    Compares only the factors with data in both weeks: one that has just started having
+    data moves the total in one step, which says nothing about the lifestyle. None with
+    fewer than MIN_FACTORS_FOR_CHANGE of them.
     """
-    if len(series) < MIN_WEEKS_FOR_PACE:
+    a, b = _years_by_factor(now), _years_by_factor(before)
+    shared = a.keys() & b.keys()
+    if len(shared) < MIN_FACTORS_FOR_CHANGE:
         return None
-
-    # Handle sequence of dates+floats or plain floats
-    points: list[tuple[float, float]] = []
-    first_item = series[0]
-    if isinstance(first_item, tuple):
-        date_series: list[tuple[dt.date, float]] = [
-            (item[0], float(item[1]))
-            for item in series
-            if isinstance(item, tuple) and len(item) == 2 and item[1] is not None
-        ]
-        if len(date_series) < MIN_WEEKS_FOR_PACE:
-            return None
-        d0 = date_series[0][0]
-        for d, y in date_series:
-            # Calendar year in Julian days
-            t = (d - d0).days / 365.25
-            points.append((t, y))
-    else:
-        float_series: list[float] = [
-            float(item) for item in series if not isinstance(item, tuple) and item is not None
-        ]
-        if len(float_series) < MIN_WEEKS_FOR_PACE:
-            return None
-        for i, y in enumerate(float_series):
-            # 52 weeks per year
-            points.append((i / 52.0, y))
-
-    n = len(points)
-    if n < MIN_WEEKS_FOR_PACE:
-        return None
-
-    sum_x = sum(p[0] for p in points)
-    sum_y = sum(p[1] for p in points)
-    mean_x = sum_x / n
-    mean_y = sum_y / n
-
-    denom = sum((p[0] - mean_x) ** 2 for p in points)
-    if denom == 0.0:
-        slope = 0.0
-    else:
-        numer = sum((p[0] - mean_x) * (p[1] - mean_y) for p in points)
-        slope = numer / denom
-
-    pace = 1.0 + slope
-    return max(PACE_CLAMP[0], min(PACE_CLAMP[1], pace))
+    years = round(sum(a[k] - b[k] for k in shared), 1)
+    return HealthspanChange(years=years, clear=abs(years) >= CLEAR_CHANGE_YEARS)
 
 
 # --- Healthspan Aggregator ------------------------------------------------------------
@@ -611,21 +568,17 @@ def calculate_pace_of_aging(
 def calculate_healthspan(
     factors: Sequence[FactorResult],
     age: int | None = None,
-    weekly_deltas: Sequence[float] | Sequence[tuple[dt.date, float]] = (),
 ) -> HealthspanResult:
-    """Combine individual factor results into total delta years, pace, and biological age."""
+    """Combine individual factor results into total delta years and biological age."""
     factors_list = list(factors)
-    active_factors = [f for f in factors_list if f.has_data and f.years is not None]
-    factors_with_data = len(active_factors)
+    factors_with_data = sum(1 for f in factors_list if f.has_data)
 
     if factors_with_data == 0:
         delta_years: float | None = None
     else:
-        raw_delta = sum(f.years for f in active_factors if f.years is not None)
+        raw_delta = sum(f.years for f in factors_list if f.has_data and f.years is not None)
         delta_years = max(TOTAL_YEARS_CLAMP[0], min(TOTAL_YEARS_CLAMP[1], raw_delta))
         delta_years = round(delta_years, 1)
-
-    pace = calculate_pace_of_aging(weekly_deltas)
 
     biological_age: float | None = None
     if age is not None and delta_years is not None:
@@ -633,7 +586,6 @@ def calculate_healthspan(
 
     return HealthspanResult(
         delta_years=delta_years,
-        pace=round(pace, 2) if pace is not None else None,
         age=age,
         biological_age=biological_age,
         factors=factors_list,

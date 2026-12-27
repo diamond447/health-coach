@@ -12,7 +12,8 @@ import {
   formatFactorEffect,
   formatFactorValue,
   formatNumber,
-  formatPace,
+  formatQuarterChange,
+  formatSyncTime,
   formatTime,
   getTodayString,
   isToday,
@@ -94,6 +95,15 @@ describe("formatDateCzech", () => {
   });
 });
 
+describe("formatSyncTime", () => {
+  it("names the day unless it is today", () => {
+    const now = new Date("2026-12-24T09:00:00+01:00");
+    expect(formatSyncTime("2026-12-24T08:44:00+01:00", now)).toBe("v 08:44");
+    expect(formatSyncTime("2026-12-23T23:50:00+01:00", now)).toBe("včera v 23:50");
+    expect(formatSyncTime("2026-12-22T08:44:00+01:00", now)).toBe("22. 12. v 08:44");
+  });
+});
+
 describe("formatTime", () => {
   it("extracts HH:MM", () => {
     expect(formatTime("2026-10-25T14:30:00+01:00")).toBe("14:30");
@@ -149,12 +159,11 @@ describe("zone colors", () => {
 });
 
 describe("healthspan helpers", () => {
-  it("formats pace correctly", () => {
-    expect(formatPace(0.8)).toBe("0,8×");
-    expect(formatPace(1.0)).toBe("1,0×");
-    expect(formatPace(1.25)).toBe("1,3×");
-    expect(formatPace(null)).toBe("—");
-    expect(formatPace(undefined)).toBe("—");
+  it("tells a clear change over a quarter from noise", () => {
+    expect(formatQuarterChange({ years: -1.2, clear: true })).toBe("−1,2 roku");
+    expect(formatQuarterChange({ years: 0.9, clear: true })).toBe("+0,9 roku");
+    expect(formatQuarterChange({ years: -0.4, clear: false })).toBe("bez jasné změny");
+    expect(formatQuarterChange(null)).toBe("—");
   });
 
   it("formats factor effect with color", () => {

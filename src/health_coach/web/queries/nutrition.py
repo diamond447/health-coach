@@ -7,7 +7,7 @@ from typing import Any
 
 from sqlalchemy import Connection, text
 
-from health_coach.analytics.tdee import estimate_from_db
+from health_coach.analytics.tdee import complete_days, estimate_from_db
 from health_coach.config import get_settings
 from health_coach.mcp_server import quality
 from health_coach.mcp_server.tools.discovery import current_targets
@@ -50,8 +50,9 @@ def query_nutrition(conn: Connection, date_str: str | None = None) -> dict[str, 
         float(totals_row["carbs_g"]) if totals_row and totals_row["carbs_g"] is not None else 0.0
     )
     fat_g = float(totals_row["fat_g"]) if totals_row and totals_row["fat_g"] is not None else 0.0
+    # Nobody estimates the fibre of a meal in a photo: unknown is not zero.
     fiber_g = (
-        float(totals_row["fiber_g"]) if totals_row and totals_row["fiber_g"] is not None else 0.0
+        float(totals_row["fiber_g"]) if totals_row and totals_row["fiber_g"] is not None else None
     )
 
     t_kcal = targets.get("kcal") if targets else None
@@ -135,22 +136,29 @@ def query_nutrition(conn: Connection, date_str: str | None = None) -> dict[str, 
         "entries_total": entries_total,
     }
 
-    # TDEE estimate (14 days window)
-    tdee_res, _, _ = estimate_from_db(conn, target_date, window_days=14)
+    # The same window as the coach's estimate, so both show one number
+    tdee_res, _, _ = estimate_from_db(conn, target_date)
     tdee = tdee_res.tdee
 
     balance = round(kcal - tdee) if tdee is not None else None
 
-    # 14-day mean balance
-    past_14_start = target_date - dt.timedelta(days=13)
-    past_14_kcals = conn.execute(
-        text(
-            "SELECT avg(kcal) FROM v_nutrition_daily "
-            "WHERE local_date BETWEEN :s AND :e AND kcal IS NOT NULL"
-        ),
-        {"s": past_14_start, "e": target_date},
-    ).scalar()
-    avg_14_intake = float(past_14_kcals) if past_14_kcals is not None else None
+    # Mean balance of the 14 days before, like the estimate: today is not eaten up yet
+    past_14_kcals = complete_days(
+        [
+            float(k)
+            for k in conn.execute(
+                text(
+                    "SELECT kcal FROM v_nutrition_daily "
+                    "WHERE local_date BETWEEN :s AND :e AND kcal IS NOT NULL"
+                ),
+                {
+                    "s": target_date - dt.timedelta(days=14),
+                    "e": target_date - dt.timedelta(days=1),
+                },
+            ).scalars()
+        ]
+    )
+    avg_14_intake = sum(past_14_kcals) / len(past_14_kcals) if past_14_kcals else None
     mean_14_balance = (
         round(avg_14_intake - tdee) if avg_14_intake is not None and tdee is not None else None
     )
@@ -214,7 +222,9 @@ def query_nutrition(conn: Connection, date_str: str | None = None) -> dict[str, 
         "target_kcal": round(target_kcal) if target_kcal else None,
         "remaining_kcal": round(target_kcal - kcal) if target_kcal else None,
         "phase": targets.get("phase") if targets else None,
-        "weekly_rate_target_kg": (targets.get("weekly_rate_min_kg") if targets else None),
+        "weekly_rate_target_kg": [targets["weekly_rate_min_kg"], targets["weekly_rate_max_kg"]]
+        if targets and None not in (targets["weekly_rate_min_kg"], targets["weekly_rate_max_kg"])
+        else None,
         "macros": [
             {
                 "name": "Bílkoviny",
@@ -245,6 +255,7 @@ def query_nutrition(conn: Connection, date_str: str | None = None) -> dict[str, 
         "energy_balance": {
             "intake": round(kcal),
             "tdee": round(tdee) if tdee else None,
+            "tdee_margin": round(tdee_res.margin) if tdee and tdee_res.margin else None,
             "balance": balance,
             "mean_14_balance": mean_14_balance,
             "expected_weekly_change": expected_weekly_change,
@@ -254,7 +265,7 @@ def query_nutrition(conn: Connection, date_str: str | None = None) -> dict[str, 
         "protein_hits_days": protein_hits,
         "micros": micros_list,
         "micros_coverage": micros_coverage,
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }
 
 

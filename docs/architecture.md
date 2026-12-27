@@ -39,13 +39,13 @@ Conventions:
 | Body and nutrition | `body_metrics`, `foods`, `nutrition_entries`, `checkins` |
 | Strength (mirror of openGym) | `exercises`, `strength_sessions`, `strength_sets` |
 | Coaching state | `targets`, `goals`, `coach_log`, `tdee_estimates`, `daily_scores`, `journal_entries`, `app_settings` |
-| Audit | `mcp_audit` (tool, subject, duration, error; kept 180 days) |
+| Audit | `mcp_audit` (tool, subject, duration, error, and of the arguments only IDs, dates and sizes; kept 180 days) |
 
 Views: `v_daily` (one row per day across all domains), `v_body_daily`, `v_weight_trend`
 (7-day average and weekly rate), `v_nutrition_daily`, `v_recovery_baseline` (30-day
 baselines for resting HR and HRV), `v_strength_volume_weekly` (hard sets per muscle),
-`v_exercise_e1rm`. `daily_range(start, end)` returns the `v_daily` rows of a date range
-and is what the tools use: a filter on `v_daily` itself does not reach the aggregates
+`v_strength_set` (sets with their volume), `v_exercise_e1rm`. `daily_range(start, end)`
+returns the `v_daily` rows of a date range and is what the tools use: a filter on `v_daily` itself does not reach the aggregates
 behind its joins, so it always computes the whole history.
 
 ## Database roles
@@ -97,8 +97,8 @@ front of it can fail.
 | `opengym_catalogue` | daily 03:30 | openGym exercise catalogue and custom exercises |
 | `derived_snapshot` | daily 04:30 | TDEE estimate snapshot, `mcp_audit` cleanup |
 | `scores_recent` | every 30 min | Daily scores (recovery, strain, sleep): yesterday and today (offset 10 min after google_recent) |
-| `scores_week` | daily 04:45 | Daily scores (recovery, strain, sleep): last 7 days |
-| `healthspan_recent` | daily 05:00 | Estimated biological age (healthspan) and pace: current and previous week |
+| `scores_history` | daily 04:45 | Daily scores (recovery, strain, sleep): last 365 days, a few seconds |
+| `healthspan_recent` | daily 05:00 | Estimated biological age (healthspan): last 26 weeks |
 | `data_quality` | daily 09:00 | ntfy alert for stale syncs and logging gaps |
 | `morning_recovery` | every 10 min 05:00–11:50 | ntfy push with recovery %, zone, strain target, and sleep duration |
 | `bedtime_reminder` | every 5 min | ntfy push reminder starting 30 min before planned bedtime |

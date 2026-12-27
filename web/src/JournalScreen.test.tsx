@@ -4,8 +4,18 @@ import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
 import { fixtures } from "./fixtures";
-import { JournalScreen } from "./screens/JournalScreen";
+import { amountText, JournalScreen } from "./screens/JournalScreen";
 import { JournalResponse } from "./types";
+
+it.each([
+  [1, "nápoje", "1 nápoj"],
+  [2, "nápoje", "2 nápoje"],
+  [5, "nápoje", "5 nápojů"],
+  [1.5, "nápoje", "1,5 nápoje"],
+  [1, "šálky", "1 šálek"],
+])("counts %s %s in Czech", (amount, unit, text) => {
+  expect(amountText(amount, unit)).toBe(text);
+});
 
 describe("JournalScreen interactive writing", () => {
   const root = document.createElement("div");
@@ -219,6 +229,62 @@ describe("JournalScreen interactive writing", () => {
       amount: 3,
       note: null,
     });
+  });
+
+  it("a failed save returns the stepper to the saved amount, not to the last tap", async () => {
+    const answer = { error: null, asOf: null, isOffline: false, sessionExpired: false };
+    vi.spyOn(api, "apiFetch").mockResolvedValue({ ...answer, data: baseJournal });
+    vi.spyOn(api, "apiSend").mockResolvedValue({ ...answer, data: null, error: "x" });
+    await act(async () => render(<JournalScreen date="2026-10-25" />, root));
+    await act(async () => Promise.resolve());
+
+    for (const shown of ["3 nápoje", "4 nápoje"]) {
+      const more = root.querySelector('button[aria-label="Zvýšit Alkohol"]') as HTMLButtonElement;
+      await act(async () => more.click());
+      expect(root.textContent).toContain(shown);
+    }
+    await act(async () => {
+      vi.advanceTimersByTime(650);
+    });
+    expect(root.textContent).toContain("2 nápoje");
+    expect(root.textContent).toContain("Nepodařilo se uložit");
+  });
+
+  it("saves a pending stepper change when the app goes to the background", async () => {
+    const answer = { error: null, asOf: null, isOffline: false, sessionExpired: false };
+    vi.spyOn(api, "apiFetch").mockResolvedValue({ ...answer, data: baseJournal });
+    const send = vi.spyOn(api, "apiSend").mockResolvedValue({ ...answer, data: baseJournal });
+    await act(async () => render(<JournalScreen date="2026-10-25" />, root));
+    await act(async () => Promise.resolve());
+
+    const more = root.querySelector('button[aria-label="Zvýšit Alkohol"]') as HTMLButtonElement;
+    await act(async () => more.click());
+    expect(send).not.toHaveBeenCalled();
+    const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    hidden.mockRestore();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads the entries again on return after a long absence", async () => {
+    const answer = { error: null, asOf: null, isOffline: false, sessionExpired: false };
+    const load = vi.spyOn(api, "apiFetch").mockResolvedValue({ ...answer, data: baseJournal });
+    await act(async () => render(<JournalScreen date="2026-10-25" />, root));
+    await act(async () => Promise.resolve());
+
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now");
+    for (const [minutes, loads] of [[5, 1], [11, 2]]) {
+      clock.mockReturnValue(now + minutes * 60_000);
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(load).toHaveBeenCalledTimes(loads);
+    }
+    clock.mockRestore();
+    expect(load.mock.lastCall?.[0]).toContain(`log_date=${baseJournal.log_date}`);
   });
 
   it("rolls back and shows Czech error line on failure", async () => {

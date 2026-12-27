@@ -1,7 +1,9 @@
 import datetime as dt
 
 from health_coach.analytics.journal import (
+    NOTHING,
     JournalEntryData,
+    JournalInsightsResult,
     compute_journal_insights,
 )
 
@@ -146,3 +148,29 @@ def test_to_dict_format() -> None:
     assert d["insufficient"][0]["behavior"] == "cold_exposure"
     assert d["insufficient"][0]["with_count"] == 1
     assert d["insufficient"][0]["without_count"] == 0
+
+
+def _evenings(with_recs: list[int], without_recs: list[int]) -> JournalInsightsResult:
+    """Evenings with alcohol, then evenings logged as without any habit."""
+    start = dt.date(2026, 9, 1)
+    entries: list[JournalEntryData] = []
+    recovery: dict[dt.date, int] = {}
+    for i, rec in enumerate(with_recs + without_recs):
+        d = start + dt.timedelta(days=i)
+        entries.append(JournalEntryData(d, "alcohol" if i < len(with_recs) else NOTHING))
+        recovery[d + dt.timedelta(days=1)] = rec
+    return compute_journal_insights(entries, recovery)
+
+
+def test_evening_without_habits_counts_as_without() -> None:
+    result = _evenings([40, 45, 38, 42, 44], [70, 75, 68, 72, 74])
+    [alcohol] = result.insights  # "none" is no habit of its own
+    assert (alcohol.behavior, alcohol.without_count, alcohol.clear) == ("alcohol", 5, True)
+    assert result.insufficient == []
+
+
+def test_difference_within_chance_is_not_clear() -> None:
+    [alcohol] = _evenings([40, 75, 52, 66, 47], [70, 48, 81, 55, 76]).insights
+    assert alcohol.difference_pp == -10.0
+    assert alcohol.margin_pp > 10
+    assert not alcohol.clear

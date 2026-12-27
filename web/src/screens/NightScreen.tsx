@@ -1,38 +1,19 @@
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { Skeleton } from "../components/Skeleton";
 import { TimeChart } from "../components/TimeChart";
 import { formatDateCzech, formatDecimal } from "../helpers";
 import { NightResponse } from "../types";
+import { useApiData } from "../useApiData";
 
 interface NightScreenProps {
   date: string;
 }
 
 export function NightScreen({ date }: NightScreenProps) {
-  const [data, setData] = useState<NightResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-
-  const loadData = async (isRef = false) => {
-    if (isRef) setRefreshing(true);
-    else setLoading(true);
-
-    const res = await apiFetch<NightResponse>(
-      `/api/night?date=${encodeURIComponent(date)}&days=30`
-    );
-    if (res.data) {
-      setData(res.data);
-    }
-    setLoading(false);
-    setRefreshing(false);
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [date]);
+  const { data, loading, refreshing, refresh } = useApiData<NightResponse>(
+    `/api/night?date=${encodeURIComponent(date)}&days=30`
+  );
 
   const query = date ? `?date=${encodeURIComponent(date)}` : "";
   const dateFormatted = formatDateCzech(date);
@@ -44,7 +25,7 @@ export function NightScreen({ date }: NightScreenProps) {
         backHref={`/${query}`}
         backLabel="Zpět na Dnes"
         asOf={data?.as_of}
-        onRefresh={() => loadData(true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 

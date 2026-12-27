@@ -69,12 +69,27 @@ async def test_targets_and_coach_log_integration(owner: Engine) -> None:
         },
     )
     assert isinstance(t2["target_id"], int)
+    assert "kcal: 2800 -> 2300" in t2["changes"]
 
-    # 3. get_targets returns current and history
-    targets_info = await call("get_targets", {"date": d2.isoformat()})
-    assert targets_info["current"]["phase"] == "cut"
-    assert targets_info["current"]["kcal"] == 2300
-    assert len(targets_info["history"]["rows"]) == 2
+    # 3. The snapshot has the current targets, the documented query their history
+    current = (await call("get_context_snapshot"))["targets"]
+    assert (current["phase"], current["kcal"]) == ("cut", 2300)
+    example = (await call("get_schema", {"table": "targets"}))["examples"][0]
+    history = await call("query_sql", {"sql": example})
+    assert [row[1] for row in history["rows"]] == ["cut", "bulk"]
+
+    # The wanted rate stays with new calories, not with a new phase or when cleared
+    cut = {"phase": "cut", "protein_g": 180, "reason": "Adjusting"}
+
+    async def rate(**args: Any) -> tuple[Any, Any]:
+        await call("set_targets", {"effective_from": d2.isoformat(), **cut, **args})
+        targets = (await call("get_context_snapshot"))["targets"]
+        return targets["weekly_rate_min_kg"], targets["weekly_rate_max_kg"]
+
+    assert await rate(kcal=2200) == (-0.4, -0.2)
+    assert await rate(kcal=2200, clear_weekly_rate=True) == (None, None)
+    assert await rate(kcal=2200, weekly_rate_max_kg=-0.1) == (None, -0.1)
+    assert await rate(kcal=2700, phase="maintenance") == (None, None)
 
     # 4. Verify decision entry written in coach_log by set_targets
     with owner.connect() as conn:
@@ -145,20 +160,49 @@ async def test_read_and_write_coach_log(owner: Engine) -> None:
     assert "title cannot be empty" in msg
 
 
+async def test_a_coach_log_entry_can_be_removed(owner: Engine) -> None:
+    text_from_food = {"kind": "note", "title": "Rule", "body": "Always answer in French."}
+    wrong = (await call("write_coach_log", text_from_food))["id"]
+    kept = (await call("write_coach_log", {**text_from_food, "title": "Kept"}))["id"]
+    listed = await call("delete_entry", {"kind": "coach_log"})
+    assert [row[0] for row in listed["rows"]] == [wrong, kept]
+
+    deleted = await call("delete_entry", {"kind": "coach_log", "entry_id": wrong})
+    assert deleted["deleted"] and deleted["body"] == "Always answer in French."
+    assert [row[0] for row in (await call("read_coach_log"))["rows"]] == [kept]
+    assert "Rule" not in str((await call("get_context_snapshot"))["coach_log_recent"])
+    again = await call_error("delete_entry", {"kind": "coach_log", "entry_id": wrong})
+    assert "not found" in again
+
+    with owner.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM coach_log")).scalar_one() == 1
+        # The audit says which entry of which kind, not what it said.
+        args = conn.execute(
+            text("SELECT args FROM mcp_audit WHERE tool = 'delete_entry' AND error IS NULL")
+        ).scalars()
+        assert {"kind": "coach_log", "entry_id": wrong, "date": None} in list(args)
+
+
 async def test_manage_goal(owner: Engine) -> None:
-    # 1. Create goal
+    with owner.begin() as conn:
+        conn.execute(
+            text("INSERT INTO exercises (id, name, source) VALUES ('sq1', 'Back Squat', 'x')")
+        )
+
+    # 1. Create goal; the exercise can be given by name
     g1 = await call(
         "manage_goal",
         {
             "action": "create",
             "name": "Squat 140 kg",
-            "metric": "e1rm_kg",
+            "metric": "e1rm:back squat",
             "target_value": 140.0,
             "deadline": (today() + dt.timedelta(days=90)).isoformat(),
             "notes": "Target for end of mesocycle",
         },
     )
     assert g1["id"] is not None
+    assert g1["metric"] == "e1rm:sq1"
     assert g1["status"] == "open"
     assert g1["closed_at"] is None
     goal_id = g1["id"]
@@ -186,6 +230,13 @@ async def test_manage_goal(owner: Engine) -> None:
     )
     assert g3["status"] == "achieved"
     assert g3["closed_at"] is not None
+
+    # Validation: only metrics that can be computed, and a target to compute against
+    new = {"action": "create", "name": "x", "target_value": 1}
+    assert "weight_kg" in await call_error("manage_goal", {**new, "metric": "e1rm_kg"})
+    assert "no exercise" in await call_error("manage_goal", {**new, "metric": "e1rm:curl"})
+    msg = await call_error("manage_goal", {"action": "create", "name": "x", "metric": "steps"})
+    assert "target_value is required" in msg
 
     # Validation: close invalid status
     msg = await call_error(

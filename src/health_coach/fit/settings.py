@@ -11,7 +11,7 @@ class FitSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="FIT_", extra="ignore")
 
     opengym_url: str | None = None
-    opengym_version: str = "1.4.1"
+    opengym_version: str = "1.4.5"
 
     # SQLite database for user-token links
     db_path: str = "/data/fit.db"

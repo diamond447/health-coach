@@ -1,4 +1,4 @@
-"""Integration and MCP tool tests for training tools (search_exercises, get_workout_log)."""
+"""Integration and MCP tool tests for training tools (get_workout_log)."""
 
 import datetime as dt
 from typing import Any
@@ -30,45 +30,6 @@ async def call_error(tool: str, args: dict[str, Any]) -> str:
         result = await client.call_tool(tool, args)
     assert result.is_error
     return " ".join(getattr(c, "text", "") for c in result.content)
-
-
-async def test_search_exercises_empty_and_filters(owner: Engine) -> None:
-    # Empty cache returns warning
-    res = await call("search_exercises", {"query": "bench"})
-    assert "warnings" in res
-    assert "exercise cache is empty: the openGym sync has not run yet" in res["warnings"][0]
-
-    # No filter raises error
-    err = await call_error("search_exercises", {})
-    assert "give at least one of" in err
-
-    # Seed exercises
-    with owner.begin() as conn:
-        conn.execute(
-            text(
-                "INSERT INTO exercises "
-                "(id, name, category, primary_muscles, secondary_muscles, equipment) VALUES "
-                "('bench-press', 'Barbell Bench Press', 'Chest', '{chest}', "
-                " '{triceps}', '{barbell}'), "
-                "('pull-up', 'Pull Up', 'Back', '{lats}', '{biceps}', '{bodyweight}')"
-            )
-        )
-
-    # Search by query
-    found = await call("search_exercises", {"query": "bench"})
-    assert len(found["rows"]) == 1
-    assert found["rows"][0][0] == "bench-press"
-    assert found["rows"][0][1] == "Barbell Bench Press"
-
-    # Search by muscle
-    found_muscle = await call("search_exercises", {"muscle": "lats"})
-    assert len(found_muscle["rows"]) == 1
-    assert found_muscle["rows"][0][0] == "pull-up"
-
-    # Search by equipment
-    found_eq = await call("search_exercises", {"equipment": "barbell"})
-    assert len(found_eq["rows"]) == 1
-    assert found_eq["rows"][0][0] == "bench-press"
 
 
 async def test_get_workout_log(owner: Engine) -> None:

@@ -57,6 +57,22 @@ def _to_kg(weight: Any, unit: str) -> Decimal | None:
     return w.quantize(Decimal("0.01"))
 
 
+def _volume(parts: list[dict[str, Any]], unit: str) -> tuple[Decimal, Decimal]:
+    """(kg, reps) moved in a set, from its one part or its ticked sides.
+
+    A drop set adds its lighter steps. The bursts of a rest-pause set are already in its reps."""
+    steps = [
+        step
+        for part in parts
+        for step in (part, *((part.get("drops") or []) if part.get("type") == "dropset" else []))
+        if isinstance(step, dict)
+    ]
+    reps = [_decimal(step.get("r")) or Decimal(0) for step in steps]
+    weights = [_to_kg(step.get("w"), unit) or Decimal(0) for step in steps]
+    kg = sum((w * r for w, r in zip(weights, reps, strict=True)), Decimal(0))
+    return kg.quantize(Decimal("0.01")), sum(reps, Decimal(0)).quantize(Decimal("0.1"))
+
+
 @dataclass(frozen=True)
 class NormalizedSet:
     external_id: str
@@ -70,6 +86,10 @@ class NormalizedSet:
     done: bool
     set_type: str = "straight"
     notes: str | None = None
+    side_reps: Decimal | None = None  # per-side set: reps of its heaviest side, for the 1RM
+    logged_volume_kg: Decimal | None = None  # reps x weight over all sides and drops
+    volume_reps: Decimal | None = None  # the reps in it
+    per_hand: bool = False  # the weight is of one of two dumbbells
 
 
 @dataclass(frozen=True)
@@ -132,6 +152,11 @@ def normalize_workouts(
                 continue
             ex_id = str(e.get("id") or "")
             raw_sets = e.get("sets") or []
+            target = e.get("target")
+            if not isinstance(target, dict):
+                target = {}
+            # Per side is one dumbbell at a time; the view knows one-arm exercises by name.
+            per_hand = target.get("dbLoad") == "each" and not target.get("side")
 
             for s_idx, s in enumerate(raw_sets):
                 if not isinstance(s, dict):
@@ -144,26 +169,28 @@ def normalize_workouts(
 
                 # Unilateral handling
                 sides = s.get("sides")
+                side_reps: Decimal | None = None
                 w_val: Any
                 r_val: Any
                 if isinstance(sides, dict) and "L" in sides and "R" in sides:
-                    side_l = sides["L"] if isinstance(sides["L"], dict) else {}
-                    side_r = sides["R"] if isinstance(sides["R"], dict) else {}
-                    w_val = max(
-                        float(side_l.get("w") or 0.0),
-                        float(side_r.get("w") or 0.0),
+                    both = [x if isinstance(x, dict) else {} for x in (sides["L"], sides["R"])]
+                    # Like openGym: one ticked side is a completed set of that side alone.
+                    ticked = [x for x in both if x.get("done")]
+                    done = bool(ticked)
+                    counted = ticked or both
+                    w_val = max(float(x.get("w") or 0.0) for x in counted)
+                    r_val = sum(float(x.get("r") or 0.0) for x in counted)
+                    heaviest = max(
+                        (float(x.get("w") or 0), float(x.get("r") or 0)) for x in counted
                     )
-                    r_val = float(side_l.get("r") or 0.0) + float(side_r.get("r") or 0.0)
-                    done = bool(side_l.get("done") and side_r.get("done"))
-                    rirs = [
-                        float(x) for x in (side_l.get("rir"), side_r.get("rir")) if x is not None
-                    ]
+                    side_reps = Decimal(str(heaviest[1])).quantize(Decimal("0.1"))
+                    volume_kg, volume_reps = _volume(counted, unit)
+                    rirs = [float(x["rir"]) for x in counted if x.get("rir") is not None]
                     rir_val: float | None = min(rirs) if rirs else None
-                    rpes = [
-                        float(x) for x in (side_l.get("rpe"), side_r.get("rpe")) if x is not None
-                    ]
+                    rpes = [float(x["rpe"]) for x in counted if x.get("rpe") is not None]
                     rpe_val: float | None = max(rpes) if rpes else None
                 else:
+                    volume_kg, volume_reps = _volume([s], unit)
                     w_val = s.get("w")
                     r_val = s.get("r")
                     done = bool(s.get("done"))
@@ -205,6 +232,10 @@ def normalize_workouts(
                         done=done,
                         set_type=set_type,
                         notes=str(s["note"]).strip() if s.get("note") else None,
+                        side_reps=side_reps,
+                        logged_volume_kg=volume_kg,
+                        volume_reps=volume_reps,
+                        per_hand=per_hand,
                     )
                 )
 
@@ -282,14 +313,21 @@ def read_routines(state: dict[str, Any]) -> list[CompactRoutine]:
                 else None
             )
             note_val = cfg.get("note") or cfg.get("notes")
+            # A range is its top (`reps`) and its bottom (`repsMin`). `repsMax` is something
+            # else in openGym (where bodyweight reps stop climbing); older plans of this
+            # server carry it instead of `reps`.
+            reps_min = int(cfg["repsMin"]) if cfg.get("repsMin") else None
+            top = cfg.get("reps") or (cfg.get("repsMax") if reps_min else None)
+            reps = int(top) if top else None
+            is_range = reps_min is not None and reps is not None and reps_min < reps
 
             exercises.append(
                 CompactExercise(
                     id=str(cfg.get("id") or ""),
                     sets=int(cfg.get("sets") or 1),
-                    reps=int(cfg["reps"]) if cfg.get("reps") is not None else None,
-                    reps_min=int(cfg["repsMin"]) if cfg.get("repsMin") is not None else None,
-                    reps_max=int(cfg["repsMax"]) if cfg.get("repsMax") is not None else None,
+                    reps=None if is_range else reps,
+                    reps_min=reps_min if is_range else None,
+                    reps_max=reps if is_range else None,
                     weight=float(cfg["weight"]) if cfg.get("weight") is not None else None,
                     mode=mode,
                     rest_sec=int(cfg["restSec"]) if cfg.get("restSec") is not None else None,
@@ -360,12 +398,13 @@ def add_or_update_routine(state: dict[str, Any], spec: RoutineSpec) -> str:
             "mode": ex.mode,
         }
         if ex.mode == "reps":
-            if ex.reps is not None:
-                cfg["reps"] = ex.reps
-            if ex.reps_min is not None:
+            # openGym stores a range as its top in `reps` and its bottom in `repsMin`;
+            # without `reps` it shows "3 x undefined" and opens the sets empty.
+            top = ex.reps_max or ex.reps or ex.reps_min
+            if top is not None:
+                cfg["reps"] = top
+            if ex.reps_min is not None and top is not None and ex.reps_min < top:
                 cfg["repsMin"] = ex.reps_min
-            if ex.reps_max is not None:
-                cfg["repsMax"] = ex.reps_max
             if ex.weight is not None:
                 cfg["weight"] = float(ex.weight)
 

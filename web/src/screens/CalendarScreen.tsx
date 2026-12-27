@@ -1,39 +1,25 @@
-import { useEffect, useState } from "preact/hooks";
-import { apiFetch } from "../api";
+import { useState } from "preact/hooks";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { Skeleton } from "../components/Skeleton";
-import { formatDecimal, formatDurationShort } from "../helpers";
+import { formatDecimal, formatDuration, formatDurationShort, getTodayString } from "../helpers";
 import { CalendarResponse } from "../types";
+import { useApiData } from "../useApiData";
 
 interface CalendarScreenProps {
   date: string;
-  onDateChange: (date: string) => void;
+  onDayOpen: (date: string) => void;
 }
 
-export function CalendarScreen({ date, onDateChange }: CalendarScreenProps) {
+export function CalendarScreen({ date, onDayOpen }: CalendarScreenProps) {
   const [metric, setMetric] = useState<"rec" | "sleep" | "strain">("rec");
   const [monthStr, setMonthStr] = useState<string>(() => date.slice(0, 7)); // "YYYY-MM"
-  const [data, setData] = useState<CalendarResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
 
-  const loadData = async (isRef = false) => {
-    if (isRef) setRefreshing(true);
-    else setLoading(true);
+  const { data, loading, refreshing, refresh } = useApiData<CalendarResponse>(
+    `/api/calendar?month=${monthStr}`
+  );
 
-    const res = await apiFetch<CalendarResponse>(`/api/calendar?month=${monthStr}`);
-    if (res.data) {
-      setData(res.data);
-    }
-    setLoading(false);
-    setRefreshing(false);
-  };
-
-  useEffect(() => {
-    loadData();
-  }, [monthStr]);
-
+  const isCurrentMonth = monthStr >= getTodayString().slice(0, 7);
   const changeMonth = (delta: number) => {
     const [y, m] = monthStr.split("-").map(Number);
     const d = new Date(y, m - 1 + delta, 1);
@@ -88,21 +74,21 @@ export function CalendarScreen({ date, onDateChange }: CalendarScreenProps) {
         backHref="/trendy"
         backLabel="Zpět na Trendy"
         asOf={data?.as_of}
-        onRefresh={() => loadData(true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 
       {/* Month nav + metric toggles */}
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
           <button
             type="button"
             onClick={() => changeMonth(-1)}
             aria-label="Předchozí měsíc"
             style={{
-              width: "36px",
-              height: "36px",
-              borderRadius: "18px",
+              width: "44px",
+              height: "44px",
+              borderRadius: "22px",
               border: "none",
               background: "#16191E",
               color: "#F2F4F7",
@@ -128,18 +114,19 @@ export function CalendarScreen({ date, onDateChange }: CalendarScreenProps) {
           <button
             type="button"
             onClick={() => changeMonth(1)}
+            disabled={isCurrentMonth}
             aria-label="Další měsíc"
             style={{
-              width: "36px",
-              height: "36px",
-              borderRadius: "18px",
+              width: "44px",
+              height: "44px",
+              borderRadius: "22px",
               border: "none",
               background: "#16191E",
-              color: "#F2F4F7",
+              color: isCurrentMonth ? "#5C636D" : "#F2F4F7",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              cursor: "pointer",
+              cursor: isCurrentMonth ? "default" : "pointer",
             }}
           >
             <svg
@@ -266,7 +253,8 @@ export function CalendarScreen({ date, onDateChange }: CalendarScreenProps) {
                   <button
                     key={idx}
                     type="button"
-                    onClick={() => cell.date && onDateChange(cell.date)}
+                    disabled={!cell.date || cell.date > getTodayString()}
+                    onClick={() => cell.date && onDayOpen(cell.date)}
                     style={{
                       aspectRatio: "1 / 1",
                       borderRadius: "10px",
@@ -356,7 +344,9 @@ export function CalendarScreen({ date, onDateChange }: CalendarScreenProps) {
                   : "–"}
               </div>
               <div style={{ fontSize: "12px", color: "#9BA3AF" }}>
-                dluh na konci měsíce {data.stats.sleep_debt_end_min} min
+                {data.stats.avg_sleep_hours !== null
+                  ? `dluh na konci měsíce ${formatDuration(data.stats.sleep_debt_end_min)}`
+                  : "–"}
               </div>
             </div>
 

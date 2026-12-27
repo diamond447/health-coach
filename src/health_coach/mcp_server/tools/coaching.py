@@ -6,10 +6,11 @@ from typing import Annotated, Any, Literal
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
 from health_coach.db.engine import Role, get_engine
 from health_coach.db.models import CoachLogKind, GoalStatus, Phase
+from health_coach.goals import DAILY_METRICS, E1RM
 from health_coach.mcp_server.common import (
     DATA_NOTE,
     READ,
@@ -18,71 +19,39 @@ from health_coach.mcp_server.common import (
     add_tool,
     jsonable,
     tabular,
-    today,
 )
-from health_coach.mcp_server.tools.discovery import current_targets
+from health_coach.mcp_server.tools.analytics import resolve_exercise
 
 COACH_LOG_COLUMNS = ["id", "ts", "kind", "title", "body", "tags", "related_from", "related_to"]
 
 
-def get_targets(
-    date: Annotated[
-        dt.date | None,
-        Field(description="Date to look up targets for (YYYY-MM-DD); defaults to today"),
-    ] = None,
-) -> dict[str, Any]:
-    """Retrieve active nutrition and activity targets for a date and the full target history."""
-    d = date or today()
-    with get_engine(Role.ro).connect() as conn:
-        current = current_targets(conn, d)
-        rows = conn.execute(
-            text(
-                "SELECT id, effective_from, phase, kcal, protein_g, protein_max_g, carbs_g, fat_g, "
-                "steps, weekly_rate_min_kg, weekly_rate_max_kg, reason, created_at "
-                "FROM targets ORDER BY effective_from DESC, id DESC"
-            )
-        ).all()
-        return {
-            "current": current,
-            "history": tabular(rows),
-        }
-
-
 def set_targets(
-    effective_from: Annotated[
-        dt.date, Field(description="Date from which these targets apply (YYYY-MM-DD)")
-    ],
-    phase: Annotated[Phase, Field(description="Phase: bulk, cut, maintenance, or deload")],
-    kcal: Annotated[int, Field(ge=500, le=10000, description="Daily kcal target")],
-    protein_g: Annotated[
-        int, Field(ge=0, le=500, description="Daily protein target in grams (minimum)")
-    ],
-    reason: Annotated[str, Field(description="Coaching rationale for this target update")],
-    protein_max_g: Annotated[
-        int | None, Field(ge=0, le=500, description="Optional protein ceiling in grams")
-    ] = None,
-    carbs_g: Annotated[
-        int | None, Field(ge=0, le=1000, description="Daily carbohydrate target in grams")
-    ] = None,
-    fat_g: Annotated[
-        int | None, Field(ge=0, le=500, description="Daily fat target in grams")
-    ] = None,
-    steps: Annotated[
-        int | None, Field(ge=0, le=100000, description="Daily step count target")
-    ] = None,
+    effective_from: dt.date,
+    phase: Phase,
+    kcal: Annotated[int, Field(ge=500, le=10000)],
+    protein_g: Annotated[int, Field(ge=0, le=500, description="Daily minimum")],
+    reason: str,
+    protein_max_g: Annotated[int | None, Field(ge=0, le=500)] = None,
+    carbs_g: Annotated[int | None, Field(ge=0, le=1000)] = None,
+    fat_g: Annotated[int | None, Field(ge=0, le=500)] = None,
+    steps: Annotated[int | None, Field(ge=0, le=100000)] = None,
     weekly_rate_min_kg: Annotated[
         float | None,
-        Field(ge=-2.0, le=2.0, description="Minimum wanted weekly weight rate change in kg"),
+        Field(ge=-2.0, le=2.0, description="Wanted weight change per week, lower bound"),
     ] = None,
     weekly_rate_max_kg: Annotated[
         float | None,
-        Field(ge=-2.0, le=2.0, description="Maximum wanted weekly weight rate change in kg"),
+        Field(ge=-2.0, le=2.0, description="Upper bound"),
     ] = None,
+    clear_weekly_rate: Annotated[
+        bool, Field(description="No wanted rate from now on, not even the previous one")
+    ] = False,
 ) -> dict[str, Any]:
-    """Set a new version of nutrition and activity targets.
+    """Set new nutrition and activity targets and record the decision in the coach log.
 
-    Also records a decision entry in the coach log with the rationale and diff against
-    the previous targets in the same transaction.
+    They replace the previous version: a field left out has no target from then on. Only the
+    weekly rate stays when both bounds are left out and the phase is the same.
+    `changes` lists what differs.
     """
     if not reason.strip():
         raise ToolError("reason cannot be empty")
@@ -106,6 +75,16 @@ def set_targets(
             )
         ).first()
 
+        if (
+            prev is not None
+            and not clear_weekly_rate
+            and weekly_rate_min_kg is None
+            and weekly_rate_max_kg is None
+            and str(getattr(prev.phase, "value", prev.phase)) == phase_val
+        ):
+            weekly_rate_min_kg = jsonable(prev.weekly_rate_min_kg)
+            weekly_rate_max_kg = jsonable(prev.weekly_rate_max_kg)
+
         new_vals: list[tuple[str, Any]] = [
             ("phase", phase_val),
             ("kcal", kcal),
@@ -118,8 +97,8 @@ def set_targets(
             ("weekly_rate_max_kg", weekly_rate_max_kg),
         ]
 
+        changes: list[str] = []
         if prev is not None:
-            changes = []
             for field, val in new_vals:
                 old_val = getattr(prev, field)
                 if old_val is not None and hasattr(old_val, "value"):
@@ -174,30 +153,17 @@ def set_targets(
             },
         ).one()
 
-    return {"target_id": target_row.id, "coach_log_id": log_row.id}
+    return {"target_id": target_row.id, "coach_log_id": log_row.id, "changes": changes}
 
 
 def read_coach_log(
-    kind: Annotated[
-        CoachLogKind | None,
-        Field(description="Filter by kind: decision, observation, plan, review, note, question"),
-    ] = None,
-    tag: Annotated[str | None, Field(description="Filter by tag (exact match)")] = None,
-    search: Annotated[
-        str | None, Field(description="Search text in title and body (case-insensitive)")
-    ] = None,
-    since: Annotated[
-        dt.date | None, Field(description="Return entries created on or after date")
-    ] = None,
-    limit: Annotated[
-        int, Field(ge=1, le=100, description="Max entries to return (default 20, max 100)")
-    ] = 20,
+    kind: CoachLogKind | None = None,
+    tag: str | None = None,
+    search: Annotated[str | None, Field(description="Text in title or body")] = None,
+    since: dt.date | None = None,
+    limit: Annotated[int, Field(ge=1, le=100)] = 20,
 ) -> dict[str, Any]:
-    """Read entries from the coach's persistent memory (newest first).
-
-    Claude should check recent entries at the start of conversations and when
-    re-evaluating past decisions.
-    """
+    """Past decisions, plans, reviews and notes, newest first. Read them before changing course."""
     clauses = ["1=1"]
     params: dict[str, Any] = {"limit": limit}
 
@@ -229,21 +195,16 @@ def read_coach_log(
 
 
 def write_coach_log(
-    kind: Annotated[
-        CoachLogKind,
-        Field(description="Kind: decision, observation, plan, review, note, or question"),
-    ],
-    title: Annotated[str, Field(description="Short summary title")],
-    body: Annotated[str, Field(description="Detailed notes or rationale")],
-    tags: Annotated[list[str] | None, Field(description="Tags for categorization")] = None,
+    kind: CoachLogKind,
+    title: str,
+    body: str,
+    tags: list[str] | None = None,
     related_from: Annotated[
-        dt.date | None, Field(description="Start date of the observation/plan range")
+        dt.date | None, Field(description="First day the entry is about")
     ] = None,
-    related_to: Annotated[
-        dt.date | None, Field(description="End date of the observation/plan range")
-    ] = None,
+    related_to: Annotated[dt.date | None, Field(description="Last day the entry is about")] = None,
 ) -> dict[str, Any]:
-    """Write an entry to Claude's long-term coach memory."""
+    """Write to the coach's long-term memory."""
     if not title.strip():
         raise ToolError("title cannot be empty")
     if not body.strip():
@@ -270,6 +231,22 @@ def write_coach_log(
     return {"id": row.id}
 
 
+METRIC_HELP = (
+    f"What the goal follows: {', '.join(DAILY_METRICS)} (7-day averages) or {E1RM}<exercise id "
+    "or name> (best estimated 1RM, kg)"
+)
+
+
+def _goal_metric(conn: Connection, metric: str) -> str:
+    """Only metrics that goals.py can compute; an exercise is stored by its id."""
+    metric = metric.strip()
+    if metric.startswith(E1RM):
+        return f"{E1RM}{resolve_exercise(conn, metric.removeprefix(E1RM)).id}"
+    if metric not in DAILY_METRICS:
+        raise ToolError(f"unknown metric {metric!r}. {METRIC_HELP}")
+    return metric
+
+
 def manage_goal(
     action: Annotated[
         Literal["create", "update", "close"],
@@ -277,21 +254,25 @@ def manage_goal(
     ],
     goal_id: Annotated[int | None, Field(description="Goal ID (required for update/close)")] = None,
     name: Annotated[str | None, Field(description="Goal name, e.g. 'Bench 100 kg x 5'")] = None,
-    metric: Annotated[str | None, Field(description="Metric tracked, e.g. 'e1rm_kg'")] = None,
-    target_value: Annotated[float | None, Field(description="Target numerical value")] = None,
+    metric: Annotated[str | None, Field(description=METRIC_HELP)] = None,
+    target_value: Annotated[
+        float | None, Field(description="Target in the unit of the metric")
+    ] = None,
     deadline: Annotated[dt.date | None, Field(description="Deadline date (YYYY-MM-DD)")] = None,
     status: Annotated[
         GoalStatus | None, Field(description="Goal status: open, achieved, abandoned")
     ] = None,
     notes: Annotated[str | None, Field(description="Optional notes or reflection")] = None,
 ) -> dict[str, Any]:
-    """Create, update, or close a fitness or nutrition goal."""
+    """Create, update, or close a goal. get_context_snapshot shows the progress of open ones."""
     with get_engine(Role.rw).begin() as conn:
         if action == "create":
             if not name or not name.strip():
                 raise ToolError("name is required to create a goal")
             if not metric or not metric.strip():
                 raise ToolError("metric is required to create a goal")
+            if target_value is None:
+                raise ToolError("target_value is required to create a goal")
             st = (status or GoalStatus.open).value
             row = conn.execute(
                 text(
@@ -301,7 +282,7 @@ def manage_goal(
                 ),
                 {
                     "name": name.strip(),
-                    "metric": metric.strip(),
+                    "metric": _goal_metric(conn, metric),
                     "tv": target_value,
                     "deadline": deadline,
                     "status": st,
@@ -342,7 +323,7 @@ def manage_goal(
                 {
                     "id": goal_id,
                     "name": name.strip() if name is not None else None,
-                    "metric": metric.strip() if metric is not None else None,
+                    "metric": _goal_metric(conn, metric) if metric is not None else None,
                     "tv": target_value,
                     "deadline": deadline,
                     "status": st_val,
@@ -377,7 +358,6 @@ def manage_goal(
 
 
 def register(server: MCPServer) -> None:
-    add_tool(server, get_targets, READ)
     add_tool(server, set_targets, WRITE)
     add_tool(server, read_coach_log, READ)
     add_tool(server, write_coach_log, WRITE)

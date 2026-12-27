@@ -2,30 +2,35 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 from typing import Any
+
+from sqlalchemy import Connection, text
 
 BEHAVIOR_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 
 # The web app can show, log and remove entries for today and this many days back.
 WEB_LOG_WINDOW_DAYS = 14
 
+# Behavior and what its name or amount does not say; the coach's tools show both.
 KNOWN_BEHAVIORS: tuple[tuple[str, str], ...] = (
-    ("alcohol", "Standard drinks consumed (amount = standard drinks)"),
-    ("caffeine_late", "Caffeine consumed after 14:00"),
-    ("late_meal", "Meal consumed less than 2 hours before bed"),
-    ("screen_in_bed", "Screen use while in bed"),
-    ("sauna", "Sauna session"),
-    ("cold_exposure", "Cold shower, plunge or ice bath"),
-    ("stretching", "Stretching or mobility work"),
-    ("meditation", "Meditation or breathwork"),
-    ("reading", "Reading before sleep"),
-    ("nap", "Daytime nap"),
-    ("high_stress", "Unusually high stress day"),
-    ("illness", "Acute illness, cold, or infection"),
-    ("travel", "Travel or significant time zone shift"),
-    ("sex", "Sexual activity"),
-    ("magnesium", "Magnesium supplement before bed"),
+    ("alcohol", "amount = standard drinks"),
+    ("caffeine_late", "after 14:00"),
+    ("late_meal", "less than 2 hours before bed"),
+    ("screen_in_bed", ""),
+    ("sauna", ""),
+    ("cold_exposure", ""),
+    ("stretching", ""),
+    ("meditation", ""),
+    ("reading", "before sleep"),
+    ("nap", ""),
+    ("high_stress", ""),
+    ("illness", ""),
+    ("travel", ""),
+    ("sex", ""),
+    ("magnesium", "before bed"),
+    ("none", "none of the habits that evening, so it counts as a day without them"),
 )
 
 BEHAVIOR_LABELS: dict[str, str] = {
@@ -44,6 +49,7 @@ BEHAVIOR_LABELS: dict[str, str] = {
     "travel": "Cestování",
     "sex": "Sex",
     "magnesium": "Hořčík večer",
+    "none": "Nic z toho",
 }
 
 # Ordered list of tappable habits for the PWA journal screen
@@ -63,4 +69,18 @@ JOURNAL_OPTIONS: list[dict[str, Any]] = [
     {"behavior": "travel", "name": BEHAVIOR_LABELS["travel"], "unit": None},
     {"behavior": "illness", "name": BEHAVIOR_LABELS["illness"], "unit": None},
     {"behavior": "sex", "name": BEHAVIOR_LABELS["sex"], "unit": None},
+    {"behavior": "none", "name": BEHAVIOR_LABELS["none"], "unit": None},
 ]
+
+
+def drop_contradicted_nothing(conn: Connection, day: dt.date) -> None:
+    """Remove the day's "none" once the day has a habit, whichever was logged first."""
+    conn.execute(
+        text(
+            "UPDATE journal_entries n SET deleted_at = now(), updated_at = now() "
+            "WHERE n.local_date = :d AND n.behavior = 'none' AND n.deleted_at IS NULL "
+            "AND EXISTS (SELECT 1 FROM journal_entries h WHERE h.local_date = n.local_date "
+            "AND h.behavior <> 'none' AND h.deleted_at IS NULL)"
+        ),
+        {"d": day},
+    )

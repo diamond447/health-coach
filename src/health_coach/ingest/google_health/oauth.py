@@ -141,9 +141,13 @@ def finish_consent(
 
 
 def access_token(
-    engine: Engine, settings: Settings, transport: httpx.BaseTransport | None = None
+    engine: Engine,
+    settings: Settings,
+    transport: httpx.BaseTransport | None = None,
+    rejected: str | None = None,
 ) -> str:
-    """A valid access token, refreshed when it expires within 2 minutes."""
+    """A valid access token, refreshed when it expires within 2 minutes or when it is
+    `rejected`, the token the API just refused."""
     with engine.connect() as conn:
         row = conn.execute(
             text(
@@ -156,7 +160,9 @@ def access_token(
         raise ReauthRequired(f"no Google Health grant stored; run `{REAUTH_COMMAND}`")
     soon = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=2)
     if row.access_token_enc and row.expires_at and row.expires_at > soon:
-        return decrypt(row.access_token_enc, settings)
+        stored = decrypt(row.access_token_enc, settings)
+        if stored != rejected:
+            return stored
 
     client_id, secret = _require(settings)
     refresh = decrypt(row.refresh_token_enc, settings)

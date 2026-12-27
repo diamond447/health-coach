@@ -81,11 +81,16 @@ $$\text{score} = \text{clamp}\left(\text{round}\left(\frac{100}{1 + \exp(-(1.6 z
 - **Yellow zone**: $34–66$ (normal, maintain baseline strain)
 - **Red zone**: $\le 33$ (impaired recovery, focus on rest or active recovery)
 
+The baseline is the usual spread of your own nights, so the zones say how unusual a night is,
+not how tired you are. Simulated with nothing changing (HRV varying by 8-20 % from night to
+night), 13-16 % of the days are red and 2-3 % of the days end two red days in a row; with HRV
+and resting HR one standard deviation worse it is 54 % and 30 %. One red day is therefore
+weak evidence, two in a row are not, which is what the recovery screen says.
+
 ### Point contributions
 
-Each present component reports `points`: the difference between the full recovery score and the
-score computed without that component's term in the blend ($z - \tilde{w}_i z_i$). The points
-sum approximately to $\text{score} - 57$, allowing the UI to show contributions like "HRV +9".
+Each present component reports `points`: its share, by weight times deviation, of the way from an
+ordinary night (57) to this score, so 57 and the points add up to the recovery.
 
 ### Flags
 
@@ -126,7 +131,12 @@ Strain measures cardiovascular and muscular exertion over the local calendar day
 ### Muscular load (strength training)
 
 For each openGym session on day $D$:
-- **Working volume**: $\sum \text{reps} \cdot \text{weight\_kg}$ over working sets (`is_warmup = false`).
+- **Working volume**: $\sum \text{reps} \cdot \text{weight\_kg}$ over working sets (`is_warmup = false`), by
+  openGym's rules (`v_strength_set.volume_kg`): every side and every step of a drop set at its own
+  weight, both dumbbells when the weight is logged per dumbbell, and body weight for the exercises
+  that lift it (pull-ups and dips 100 %, push-ups 64 %, on the knees 49 %, incline 41 %, decline
+  74 %; an assistance machine takes its help off). The body weight is the last one measured by that
+  day. openGym itself adds body weight only with *Count body weight in bodyweight lifts* on.
 - **Session RPE**: Mean set RPE; fallback $10 - \text{RIR}$; fallback 7.0.
 - **sRPE**: $\text{Session RPE} \cdot \text{duration\_min}$.
 - **30-day caps**: 90th percentile of per-session volume and sRPE over trailing 30 days, with
@@ -173,12 +183,10 @@ In addition to total day strain, the system tracks two separate scores (similar 
 
 Total day strain (0–21) remains the composite metric of cardio and muscular load, ensuring continuity for sleep need strain bonuses and recovery-based strain targets.
 
-#### Backfill after deploy
-After applying migration 0009, historical scores must be recomputed:
-```sh
-health-coach scores backfill --days 60
-```
-This updates `daily_scores.muscular_score` and activity `score` values across trailing history.
+#### Recomputing the past
+The worker recomputes the last 365 days every night, so late edits, a new max heart rate and a
+new algorithm version reach the history by themselves. `health-coach scores backfill --days N`
+does it at once, or further back.
 
 ---
 
@@ -192,10 +200,17 @@ $$\text{need}(D) = \text{clamp}(\text{base} + \text{debt} + \text{strain\_bonus}
 
 - $\text{base}$: `HC_SLEEP_NEED_BASE_MIN` (default 480 min = 8h).
 - $\text{strain\_bonus} = \max(0, \text{strain}(D-1) - 7) \cdot 3$ minutes.
-- $\text{nap\_credit}$: Sum duration of non-main sleep sessions on $D-1$.
+- $\text{nap\_credit}$: Sum duration of non-main sleep sessions on $D-1$. A sleep within two
+  hours of the main one is the other part of an interrupted night, not a nap: the sync joins
+  the two, with the time between them as awake.
 - **Sleep debt**: Exponentially decaying deficit over trailing 14 nights ($k = 1..14$):
 
-$$\text{debt} = \min\left(120, \; \frac{\sum_k 0.75^{k-1} \max(0, \text{need}(D-k) - \text{actual}(D-k))}{\sum_k 0.75^{k-1}}\right)$$
+$$\text{debt} = \min\left(120, \; \frac{\sum_k 0.75^{k-1} \max(0, \text{own}(D-k) - \text{actual}(D-k))}{\sum_{k=1}^{14} 0.75^{k-1}}\right)$$
+
+A night without data counts as slept enough: one short night after a gap is not two hours of debt.
+$\text{own}(D) = \text{need}(D) - \text{debt}(D)$ leaves out the debt that night already carried.
+Up to `algo_version` 2 it was included, so the debt fed itself: 10 minutes too little every night
+grew to the 120-minute cap in two months, and one short night was never paid off.
 
 ### Performance, efficiency, and consistency
 
@@ -206,9 +221,10 @@ $$\text{debt} = \min\left(120, \; \frac{\sum_k 0.75^{k-1} \max(0, \text{need}(D-
 
 $$\text{consistency} = \text{clamp}\left(100 - \text{SD} \cdot \frac{100}{120}, 0, 100\right)$$
 
-### Bedtime plan for tonight (only computed for today)
+### Bedtime plan for tonight (computed for today and yesterday)
 
-- $\text{need\_tonight} = \text{base} + \text{debt including last night} + \text{today strain bonus} - \text{today naps}$.
+- $\text{need\_tonight} = \text{base} + \text{debt including last night} + \text{today strain bonus} - \text{today naps}$, stored
+  in `inputs.need_tonight_min`; `sleep_need_min` is the need of the night that ended.
 - $\text{in\_bed} = \text{need\_tonight} / \text{mean efficiency of last 7 nights}$ (fallback 0.90).
 - $\text{wake}$: Median wake time of last 14 main sleeps (fallback 07:00 local).
 - $\text{bedtime} = \text{wake} - \text{in\_bed}$.
@@ -219,6 +235,7 @@ $$\text{consistency} = \text{clamp}\left(100 - \text{SD} \cdot \frac{100}{120}, 
 
 1. **Calendar-day strain**: Strain is computed for the local day (00:00 to 24:00). Workouts
    stretching past midnight contribute to the day each minute falls on.
+   A session logged by hand while the watch was off counts by its average heart rate.
 2. **No intraday HRV**: The Google Health API currently provides nighttime resting HRV (RMSSD).
    Intraday stress / HRV spikes are not tracked.
 3. **Estimated HR max**: Without a measured max heart rate (`set_profile` or `HC_HR_MAX`), the
@@ -242,4 +259,4 @@ independently without copying code):
 
 ## See Also
 
-- [Healthspan](healthspan.md): Weekly estimated biological age, pace of aging, and factor curves.
+- [Healthspan](healthspan.md): Weekly estimated biological age, its change over a quarter, and factor curves.

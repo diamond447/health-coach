@@ -56,6 +56,47 @@ def test_parse_catalogue_with_alias_export() -> None:
     assert parse_aliases_js("export const EXDB=[];") == {}
 
 
+def test_parse_catalogue_since_1_4_3() -> None:
+    # Since v1.4.3 the exports are JSON inside a JavaScript string.
+    js = (
+        "// generated\n"
+        """export const EXDB=JSON.parse('[{"id":"1","n":"farmer\\'s walk","in":"a\\\\nb"},"""
+        """{"id":"2","n":"45\\u00b0 side bend","x":"\\\\"[odd]\\\\""}]');\n"""
+        """export const EXALIAS=JSON.parse('{"9":"1"}');\n"""
+    )
+    assert parse_catalogue_js(js) == [
+        {"id": "1", "n": "farmer's walk", "in": "a\nb"},
+        {"id": "2", "n": "45° side bend", "x": '"[odd]"'},
+    ]
+    assert parse_aliases_js(js) == {"9": "1"}
+    with pytest.raises(ValueError, match="EXDB"):
+        parse_catalogue_js("export const EXDB=JSON.parse(data);")
+
+
+def test_search_puts_the_closest_names_first() -> None:
+    names = [
+        ("air squat", "body weight"),
+        ("archer pull up", "body weight"),
+        ("band bench press", "band"),
+        ("barbell bench press", "barbell"),
+        ("dumbbell incline bench press", "dumbbell"),
+        ("hanging knee raise with throw down", "body weight"),
+        ("pull-up", "body weight"),
+        ("squat", "body weight"),
+    ]
+    catalogue = [{"id": n, "n": n, "eq": eq} for n, eq in names]
+
+    def found(query: str) -> list[str]:
+        return [ex["n"] for ex in search_catalogue(catalogue, query=query)]
+
+    assert found("squat") == ["squat", "air squat"]
+    assert found("pull up") == found("pullups") == ["pull-up", "archer pull up"]
+    assert found("bench press")[0] == "barbell bench press"
+    assert found("incline dumbbell press") == ["dumbbell incline bench press"]
+    assert found("row") == []
+    assert found("--") == []
+
+
 def test_canonical_id_stops_on_cycles() -> None:
     assert canonical_id("a", {"a": "b", "b": "a"}) in {"a", "b"}
 

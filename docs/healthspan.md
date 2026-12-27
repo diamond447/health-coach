@@ -1,6 +1,6 @@
 # Healthspan (Estimated Biological Age)
 
-`health-coach` computes a weekly estimate of biological age and pace of aging based on
+`health-coach` computes a weekly estimate of biological age based on
 lifestyle, training, and cardiovascular markers. The results are stored in the
 `healthspan_weekly` table and exposed to the AI coach via the `get_healthspan` MCP tool and
 in the Healthstats PWA at `/healthspan`.
@@ -52,7 +52,7 @@ Values outside the lowest and highest anchor points are held flat at the endpoin
 
 ---
 
-## 2. The 9 Factor Curves
+## 2. The 9 Factors
 
 ### 1. Sleep Regularity
 - **Metric**: `daily_scores.sleep_consistency` (mean consistency score 0–100 over trailing 26 weeks).
@@ -75,25 +75,16 @@ Values outside the lowest and highest anchor points are held flat at the endpoin
   - 10.0 h $\to \text{HR } 1.30$
 - **Goal in UI**: `7–9 h`
 
-### 3. Moderate Activity
-- **Metric**: Minutes per week in heart rate zones 1–3 (`daily_scores.zone_minutes` Z1–Z3, weekly mean over trailing 26 weeks).
+### 3. and 4. Cardio: Moderate and Vigorous Activity
+- **Metric**: Minutes per week in heart rate zones 1–3 and in zones 4–5 (`daily_scores.zone_minutes`, weekly mean over trailing 26 weeks).
 - **Literature**: Lee et al. 2022, *Circulation* ("Long-term leisure-time physical activity intensity and all-cause and cause-specific mortality").
-- **Anchors**:
+- **Shown as two factors, counted as one**: a minute in zones 4–5 counts as two in zones 1–3, as in the guidelines (150 moderate or 75 vigorous minutes a week). The benefit is the same one, so two separate curves gave it twice. The years are stored with the first factor; the second has `counted_in: "moderate_activity"` and no years.
+- **Anchors** (moderate minutes plus twice the vigorous ones):
   - 0 min/wk $\to \text{HR } 1.25$
   - 75 min/wk $\to \text{HR } 1.00$
   - 150 min/wk $\to \text{HR } 0.85$
   - 300 min/wk $\to \text{HR } 0.78$
-- **Goal in UI**: `≥ 150 min`
-
-### 4. Vigorous Activity
-- **Metric**: Minutes per week in heart rate zones 4–5 (`daily_scores.zone_minutes` Z4–Z5, weekly mean over trailing 26 weeks).
-- **Literature**: Lee et al. 2022, *Circulation*.
-- **Anchors**:
-  - 0 min/wk $\to \text{HR } 1.05$
-  - 20 min/wk $\to \text{HR } 1.00$
-  - 75 min/wk $\to \text{HR } 0.85$
-  - 150 min/wk $\to \text{HR } 0.80$
-- **Goal in UI**: `≥ 75 min`
+- **Goal in UI**: `≥ 150 min` in zones 1–3, `≥ 75 min` in zones 4–5
 
 ### 5. Strength Training
 - **Metric**: Hours per week of resistance training (`strength_sessions` duration, weekly mean over trailing 26 weeks).
@@ -159,22 +150,25 @@ Values outside the lowest and highest anchor points are held flat at the endpoin
 
 ---
 
-## 4. Pace of Aging
+## 4. Change Over a Quarter
 
-The pace of aging reflects whether biological age is diverging from or catching up to
-chronological time.
-- For each of the last 26 weeks, the weekly biological age delta is calculated. A week in
-  which no factor has data stores no delta (`NULL`) and is left out.
-- Only weeks with the **same number of factors with data** as the current week enter the
-  fit. A factor that starts having data changes the delta in one step, which is not aging;
-  mixing such weeks would fake a very fast or very slow pace.
-- An ordinary least squares (OLS) linear regression is fitted across calendar years:
-  $$\text{pace} = 1.0 + \text{slope}(\text{delta\_years} \text{ per calendar year})$$
-- A stable lifestyle with constant delta gives $\text{slope} = 0 \implies \text{pace} = 1.0\times$.
-- Improving health markers (delta becoming more negative over time) gives $\text{slope} < 0 \implies \text{pace} < 1.0\times$ (e.g. $0.8\times$).
-- Worsening health markers give $\text{slope} > 0 \implies \text{pace} > 1.0\times$.
-- The pace is clamped to **$[0.5, 1.5]$**.
-- At least **8 weekly values** are required; otherwise, pace is `null`.
+The latest week is compared with the one **13 weeks** earlier: the sum of the differences
+of the factors that have data in **both** weeks. A factor that starts having data moves the
+delta in one step, which says nothing about the lifestyle, so it is left out.
+
+- A difference under **0.8 years** is reported as no clear change (`clear: false`). Each week
+  averages the trailing 26 weeks of noisy days: simulated with an unchanged lifestyle, the
+  delta still moves by 0.3-0.4 years (standard deviation) in a quarter.
+- For the same reason a change of habits shows at about **half its size**: after a quarter
+  the average still holds thirteen weeks of the old ones. Simulated, 1,500 steps a day more
+  (1.4 years) moved the delta by 0.7 and passed 0.8 in fewer than half of the cases. So
+  `clear: false` does not mean that nothing changed.
+- With no comparable week, or fewer than 4 shared factors, the change is `null`.
+
+Up to algorithm version 2 this was a "pace of aging": 1 + the slope of the delta per year,
+clamped to 0.5–1.5. With an unchanged lifestyle that landed on one of the two clamps in
+57–86 % of simulated cases, because one rounding step of 0.1 years within eight weeks is
+enough. The `pace` column stays in the table, always `NULL`.
 
 ---
 
@@ -186,7 +180,7 @@ Weekly healthspan results are stored in PostgreSQL in the `healthspan_weekly` ta
 CREATE TABLE healthspan_weekly (
     week_start DATE PRIMARY KEY, -- Monday of the evaluated week
     delta_years NUMERIC(4,1),    -- e.g. -2.6
-    pace NUMERIC(3,2),           -- e.g. 0.80
+    pace NUMERIC(3,2),           -- unused since algo_version 3
     factors JSONB NOT NULL,      -- array of factor results
     factors_with_data SMALLINT NOT NULL,
     age SMALLINT,
@@ -198,11 +192,11 @@ CREATE TABLE healthspan_weekly (
 ```
 
 ### Worker Daemon
-The worker runs `healthspan_recent` nightly at **05:00 in `HC_TIMEZONE`**, recomputing the
-current week and previous week to incorporate late-syncing device data.
+The worker runs `healthspan_recent` nightly at **05:00 in `HC_TIMEZONE`** and recomputes the
+trailing 26 weeks, after the daily scores of the past year at 04:45. Only finished days count.
 
 ### CLI Backfill
-To recompute past weeks:
+To recompute them at once, or further back:
 ```sh
 health-coach healthspan backfill --weeks 26
 ```
@@ -213,4 +207,4 @@ health-coach healthspan backfill --weeks 26
 
 - **MCP Tool**: `get_healthspan(weeks=12)` returns the latest weekly estimate, factor breakdown, and trailing history for the AI assistant.
 - **Web API**: `GET /api/healthspan?weeks=26` returns `has_enough_data`, `latest`, `history`, and `as_of`.
-- **Healthstats PWA**: Screen `/healthspan` displaying biological age delta, pace of aging, signal count, 6-month factor table, and notes. Accessible directly from the Trends screen via the sub-navigation grid.
+- **Healthstats PWA**: Screen `/healthspan` displaying biological age delta, its change over a quarter, signal count, 6-month factor table, and notes. Accessible directly from the Trends screen via the sub-navigation grid.

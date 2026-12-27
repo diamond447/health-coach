@@ -3,6 +3,7 @@
 import datetime as dt
 import json
 import time
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import httpx
@@ -20,6 +21,7 @@ from health_coach.fit.store import FitStore, FitTokenKeyError
 from health_coach.fit.tools import current_subject_var, mock_transport_var
 from health_coach.mcp_server.auth import AuthConfigError
 from health_coach.opengym import catalogue
+from tests.mcp_result import json_result
 
 pytestmark = pytest.mark.anyio
 
@@ -33,6 +35,30 @@ KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+CATALOGUE_HOST = "raw.githubusercontent.com"
+CATALOGUE_JS = (
+    'export const EXDB=[{"id":"0025","n":"barbell bench press","eq":"barbell",'
+    '"tg":"pectorals","mg":"triceps","sm":["triceps"]}];'
+)
+
+
+@pytest.fixture(autouse=True)
+def catalogue_requests(
+    internet: dict[str, Callable[[httpx.Request], httpx.Response]],
+) -> Iterator[list[httpx.Request]]:
+    """GitHub serves a small catalogue; yields the requests it got."""
+    requests: list[httpx.Request] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text=CATALOGUE_JS)
+
+    internet[CATALOGUE_HOST] = serve
+    catalogue._CATALOGUE_CACHE.clear()
+    yield requests
+    catalogue._CATALOGUE_CACHE.clear()
 
 
 def _content_text(result: Any) -> str:
@@ -141,6 +167,22 @@ class FakeOpenGym:
         return httpx.Response(404, json={"error": "not found"})
 
 
+@pytest.fixture(autouse=True)
+def small_catalogue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shape of openGym's catalogue (IDs are numbers), without fetching it."""
+    exercises = [
+        {"id": "0025", "n": "Barbell Bench Press"},
+        {"id": "0047", "n": "Barbell Incline Bench Press"},
+        *(
+            {"id": i, "n": i.title()}
+            for i in ("bench", "curl", "deadlift", "press", "row", "squat")
+        ),
+    ]
+    version = FitSettings().opengym_version
+    monkeypatch.setitem(catalogue._CATALOGUE_CACHE, version, exercises)
+    monkeypatch.setitem(catalogue._ALIAS_CACHE, version, {})
+
+
 @pytest.fixture
 def fake_og() -> FakeOpenGym:
     return FakeOpenGym()
@@ -190,14 +232,14 @@ async def test_linking_and_account(
         # Successful pairing
         link_res = await client.call_tool("link_opengym", {"code": "PAIRALIC"})
         assert not link_res.is_error
-        data = link_res.structured_content
+        data = json_result(link_res)
         assert data["status"] == "linked"
         assert data["openGym_username"] == "Alice"
 
         # Check account
         acc_res = await client.call_tool("get_account", {})
         assert not acc_res.is_error
-        acc_data = acc_res.structured_content
+        acc_data = json_result(acc_res)
         assert acc_data["status"] == "connected"
         assert acc_data["openGym_username"] == "Alice"
         assert acc_data["openGym_user_id"] == "user_alice"
@@ -221,7 +263,7 @@ async def test_plan_session_preserves_unknown_fields_and_routine_weights(
                 "name": "Upper Power",
                 "exercises": [
                     {
-                        "exercise_id": "bench_press",
+                        "exercise_id": "0025",
                         "sets": [
                             {"reps": 8, "weight_kg": 80.0, "rir": 2},
                             {"reps": 8, "weight_kg": 85.0, "rir": 1},
@@ -234,7 +276,7 @@ async def test_plan_session_preserves_unknown_fields_and_routine_weights(
             },
         )
         assert not plan_res.is_error
-        plan_data = plan_res.structured_content
+        plan_data = json_result(plan_res)
         assert plan_data["status"] == "planned"
         assert plan_data["date"] == "2026-10-15"
 
@@ -248,7 +290,7 @@ async def test_plan_session_preserves_unknown_fields_and_routine_weights(
         assert routine["name"] == "Upper Power"
         assert routine["excludeFromProgression"] is True
         ex_cfg = routine["ex"][0]
-        assert ex_cfg["id"] == "bench_press"
+        assert ex_cfg["id"] == "0025"
         assert ex_cfg["pyramidWeight"] == [80.0, 85.0, 90.0]
         assert ex_cfg["pyramid"] == [8, 8, 6]
         assert ex_cfg["prog"] == "off"
@@ -256,7 +298,7 @@ async def test_plan_session_preserves_unknown_fields_and_routine_weights(
         # Check get_planned reflects the dayPlan
         planned_res = await client.call_tool("get_planned", {"days": 10})
         assert not planned_res.is_error
-        sched = planned_res.structured_content["schedule"]
+        sched = json_result(planned_res)["schedule"]
         day_15 = next((d for d in sched if d["date"] == "2026-10-15"), None)
         if day_15:
             assert day_15["planned"] == "routine"
@@ -292,7 +334,7 @@ async def test_plan_session_conflict_retry(
             },
         )
         assert not res.is_error
-        assert res.structured_content["status"] == "planned"
+        assert json_result(res)["status"] == "planned"
         # Revision should have incremented twice: once for 409 conflict, once for retry success
         assert fake_og.tokens["tok_PAIRALIC"]["rev"] == 3
 
@@ -318,10 +360,10 @@ async def test_training_history_and_trend(
                 "name": "Chest A",
                 "entries": [
                     {
-                        "id": "bench_press",
+                        "id": "0025",
                         "sets": [
                             {"w": 80.0, "r": 8, "done": True, "rir": 2, "warm": False},
-                            {"w": 85.0, "r": 8, "done": True, "rir": 1, "warm": False},
+                            {"w": 85.0, "r": 8, "done": True, "rir": 1},
                         ],
                     }
                 ],
@@ -332,7 +374,7 @@ async def test_training_history_and_trend(
                 "name": "Chest B",
                 "entries": [
                     {
-                        "id": "bench_press",
+                        "id": "0025",
                         "sets": [
                             {"w": 90.0, "r": 6, "done": True, "rir": 0, "warm": False},
                         ],
@@ -344,14 +386,14 @@ async def test_training_history_and_trend(
         # Full history
         hist_res = await client.call_tool("get_training_history", {"days": 14})
         assert not hist_res.is_error
-        assert hist_res.structured_content["sessions_count"] == 2
+        assert json_result(hist_res)["sessions_count"] == 2
 
         # Filtered by exercise with trend
         trend_res = await client.call_tool(
-            "get_training_history", {"days": 14, "exercise": "bench_press"}
+            "get_training_history", {"days": 14, "exercise": "barbell bench"}
         )
         assert not trend_res.is_error
-        trend_data = trend_res.structured_content
+        trend_data = json_result(trend_res)
         assert trend_data["sessions_count"] == 2
         trend = trend_data["trend"]
         assert trend[0]["top_weight_kg"] == 85.0
@@ -393,10 +435,10 @@ async def test_two_subjects_isolated(
         # Subject 2 cannot see Alice's planned workout
         current_subject_var.set("subject_bob")
         b_acc = await client.call_tool("get_account", {})
-        assert b_acc.structured_content["openGym_username"] == "Bob"
+        assert json_result(b_acc)["openGym_username"] == "Bob"
 
         b_plan = await client.call_tool("get_planned", {"days": 14})
-        b_sched = b_plan.structured_content["schedule"]
+        b_sched = json_result(b_plan)["schedule"]
         planned_day = next((d for d in b_sched if d["date"] == plan_date), None)
         assert planned_day is not None
         assert planned_day["planned"] == "rest" or planned_day.get("source") == "none"
@@ -409,7 +451,7 @@ async def test_two_subjects_isolated(
         current_subject_var.set("subject_alice")
         alice_check = await client.call_tool("get_account", {})
         assert not alice_check.is_error
-        assert alice_check.structured_content["openGym_username"] == "Alice"
+        assert json_result(alice_check)["openGym_username"] == "Alice"
 
 
 async def test_401_session_expired_does_not_delete_link(
@@ -492,17 +534,23 @@ async def test_additional_fit_tools(
         # 3. get_routines and get_routine
         routines_res = await client.call_tool("get_routines", {})
         assert not routines_res.is_error
-        assert routines_res.structured_content["count"] == 1
+        assert json_result(routines_res)["count"] == 1
 
         single_r = await client.call_tool("get_routine", {"routine_id": "r1"})
         assert not single_r.is_error
-        assert single_r.structured_content["name"] == "Push Heavy"
+        assert json_result(single_r)["name"] == "Push Heavy"
 
         # 4. delete_planned
         fake_og.tokens["tok_PAIRALIC"]["state"]["dayPlan"]["2026-10-25"] = "r1"
         del_res = await client.call_tool("delete_planned", {"date": "2026-10-25"})
         assert not del_res.is_error
         assert "2026-10-25" not in fake_og.tokens["tok_PAIRALIC"]["state"]["dayPlan"]
+        # A Sunday outside the weekly schedule; on a Monday the weekly routine comes back.
+        assert json_result(del_res)["opens"] == "rest"
+        fake_og.tokens["tok_PAIRALIC"]["state"]["dayPlan"]["2026-10-26"] = "r1"
+        for opens in (["Push Heavy"], "rest"):
+            del_res = await client.call_tool("delete_planned", {"date": "2026-10-26"})
+            assert json_result(del_res)["opens"] == opens
 
         # 5. log_session
         log_res = await client.call_tool(
@@ -734,29 +782,24 @@ def test_server_refuses_invalid_or_missing_fernet_key_on_startup(tmp_path: Any) 
 
 
 async def test_search_exercises_catalogue_carries_no_auth_header(
-    fit_env: tuple[FitSettings, FitStore], fake_og: FakeOpenGym
+    fit_env: tuple[FitSettings, FitStore],
+    fake_og: FakeOpenGym,
+    catalogue_requests: list[httpx.Request],
 ) -> None:
     settings, store = fit_env
     server = create_fit_server(settings, with_auth=False, store=store)
     current_subject_var.set("alice")
-
-    seen_requests: list[tuple[str, str, str | None]] = []
-
-    def tracking_handler(req: httpx.Request) -> httpx.Response:
-        seen_requests.append((req.method, str(req.url), req.headers.get("authorization")))
-        return fake_og.handler(req)
-
-    mock_transport_var.set(httpx.MockTransport(tracking_handler))
-    catalogue._CATALOGUE_CACHE.clear()
+    mock_transport_var.set(httpx.MockTransport(fake_og.handler))
 
     async with Client(server) as client:
         await client.call_tool("link_opengym", {"code": "PAIRALIC"})
+        catalogue._CATALOGUE_CACHE.clear()
+        catalogue_requests.clear()
         res = await client.call_tool("search_exercises", {"query": "bench"})
         assert not res.is_error
 
-    for _, url, auth in seen_requests:
-        if "raw.githubusercontent.com" in url:
-            assert auth is None
+    assert catalogue_requests
+    assert all("authorization" not in request.headers for request in catalogue_requests)
 
 
 async def test_input_validation_plan_session_and_models(
@@ -928,7 +971,7 @@ async def test_update_routine_fit_planned_enforcement_and_round_trip(
         # Fetch with get_routine
         get_res = await client.call_tool("get_routine", {"routine_id": rid})
         assert not get_res.is_error
-        rt_data = get_res.structured_content
+        rt_data = json_result(get_res)
 
         # Exercises match input schema: pass directly back to update_routine
         ex_input = rt_data["exercises"]
@@ -1062,7 +1105,8 @@ async def test_rep_ranges_and_pyramid_weight_distinction(
         assert "pyramidWeight" not in cfg1
         assert cfg1["weight"] == 60.0
         assert cfg1["repsMin"] == 8
-        assert cfg1["repsMax"] == 12
+        assert cfg1["reps"] == 12
+        assert "repsMax" not in cfg1
         assert cfg1["prog"] == "off"
 
         # Per-set reps -> pyramid and pyramidWeight written
@@ -1130,7 +1174,7 @@ async def test_lb_profiles_read_all_weights_in_kg(
                 "entries": [
                     {
                         "id": "bench",
-                        "sets": [{"w": 220.5, "r": 5, "done": True, "rir": 1, "warm": False}],
+                        "sets": [{"w": 220.5, "r": 5, "done": True, "rir": 1}],
                     }
                 ],
             }
@@ -1139,7 +1183,7 @@ async def test_lb_profiles_read_all_weights_in_kg(
         # get_routine converts to kg
         r_res = await client.call_tool("get_routine", {"routine_id": "r_lb"})
         assert not r_res.is_error
-        ex0 = r_res.structured_content["exercises"][0]
+        ex0 = json_result(r_res)["exercises"][0]
         assert ex0["weight_kg"] == 100.02
         assert ex0["pyramid_weight"] == [100.02, 110.0]
         assert ex0["note"] == "heavy"
@@ -1147,13 +1191,13 @@ async def test_lb_profiles_read_all_weights_in_kg(
         # get_routines converts to kg
         rs_res = await client.call_tool("get_routines", {})
         assert not rs_res.is_error
-        r_match = next(r for r in rs_res.structured_content["routines"] if r["id"] == "r_lb")
+        r_match = next(r for r in json_result(rs_res)["routines"] if r["id"] == "r_lb")
         assert r_match["exercises"][0]["weight_kg"] == 100.02
 
         # get_training_history converts to kg
         hist_res = await client.call_tool("get_training_history", {"days": 30, "exercise": "bench"})
         assert not hist_res.is_error
-        assert hist_res.structured_content["trend"][0]["top_weight_kg"] == 100.0
+        assert json_result(hist_res)["trend"][0]["top_weight_kg"] == 100.0
 
 
 async def test_exercise_notes_written_and_read_cleanly(
@@ -1192,7 +1236,7 @@ async def test_exercise_notes_written_and_read_cleanly(
         # get_routine reads note
         r_get = await client.call_tool("get_routine", {"routine_id": rid})
         assert not r_get.is_error
-        assert r_get.structured_content["exercises"][0]["note"] == "Lock out shoulders"
+        assert json_result(r_get)["exercises"][0]["note"] == "Lock out shoulders"
 
         # log_session writes note
         r_log = await client.call_tool(
@@ -1228,7 +1272,7 @@ async def test_delete_planned_rest_override_and_gc_orphans(
         st["dayPlan"]["2026-10-28"] = "rest"
         del_rest = await client.call_tool("delete_planned", {"date": "2026-10-28"})
         assert not del_rest.is_error
-        assert del_rest.structured_content["status"] == "unchanged"
+        assert json_result(del_rest)["status"] == "unchanged"
         assert st["dayPlan"]["2026-10-28"] == "rest"
 
         # 2. Deletes planned routine and GC's it
@@ -1321,9 +1365,162 @@ async def test_get_planned_mirrors_effective_routine_ids(
 
         res = await client.call_tool("get_planned", {"days": 7})
         assert not res.is_error
-        sched = res.structured_content["schedule"]
+        sched = json_result(res)["schedule"]
 
         # Find Monday
         monday = next(d for d in sched if d["weekday"] == "Monday")
         assert len(monday["routines"]) == 2
         assert [r["routine_id"] for r in monday["routines"]] == ["r_a", "r_b"]
+
+
+async def _linked(server: Any, client: Client) -> None:
+    current_subject_var.set("alice")
+    assert not (await client.call_tool("link_opengym", {"code": "PAIRALIC"})).is_error
+
+
+async def test_plan_writes_ranges_and_max_the_way_opengym_reads_them(
+    fit_env: tuple[FitSettings, FitStore], fake_og: FakeOpenGym
+) -> None:
+    settings, store = fit_env
+    server = create_fit_server(settings, with_auth=False, store=store)
+    date = (dt.datetime.now(settings.tz).date() + dt.timedelta(days=1)).isoformat()
+    async with Client(server) as client:
+        await _linked(server, client)
+        res = await client.call_tool(
+            "plan_session",
+            {
+                "date": date,
+                "name": "Push",
+                "exercises": [
+                    {"exercise_id": "0025", "reps_min": 8, "reps_max": 12, "weight_kg": 60},
+                    {"exercise_id": "0047", "sets": 2, "reps": "max", "weight_kg": 40},
+                ],
+            },
+        )
+        assert not res.is_error, _content_text(res)
+        st = fake_og.tokens["tok_PAIRALIC"]["state"]
+        flat, amrap = st["routines"][0]["ex"]
+        # openGym: "3 x 8-12" is reps 12 with repsMin 8; repsMax alone reads "3 x undefined".
+        assert (flat["repsMin"], flat["reps"], "repsMax" in flat) == (8, 12, False)
+        assert (amrap["pyramid"], amrap["pyramidWeight"]) == (["max", "max"], [40.0, 40.0])
+
+        # What get_routine returns is still the range that was asked for.
+        got = await client.call_tool("get_routine", {"routine_id": st["routines"][0]["id"]})
+        ex = json_result(got)["exercises"][0]
+        assert "reps" not in ex and (ex["reps_min"], ex["reps_max"]) == (8, 12)
+
+        res = await client.call_tool(
+            "plan_session",
+            {"date": date, "name": "X", "exercises": [{"exercise_id": "bench_press", "reps": 5}]},
+        )
+        assert res.is_error and "search_exercises" in _content_text(res)
+
+        # What openGym could not show is refused, not dropped.
+        warmup = [{"reps": 5, "weight_kg": 40, "warmup": True}, {"reps": 5, "weight_kg": 80}]
+        for exercise, problem in (
+            ({"sets": 3, "weight_kg": 50}, "how many reps"),
+            ({"sets": warmup}, "working sets only"),
+            ({"reps_range": "8-12"}, "reps_range"),
+        ):
+            exercises = [{"exercise_id": "0025", **exercise}]
+            res = await client.call_tool(
+                "plan_session", {"date": date, "name": "X", "exercises": exercises, "replace": True}
+            )
+            assert res.is_error and problem in _content_text(res)
+
+
+async def test_log_session_records_only_what_was_done(
+    fit_env: tuple[FitSettings, FitStore], fake_og: FakeOpenGym
+) -> None:
+    settings, store = fit_env
+    server = create_fit_server(settings, with_auth=False, store=store)
+    today = dt.datetime.now(settings.tz).date()
+
+    async with Client(server) as client:
+        await _linked(server, client)
+
+        async def log(exercise: dict[str, Any], day: dt.date = today) -> Any:
+            args = {"date": day.isoformat(), "exercises": [{"exercise_id": "0025", **exercise}]}
+            return await client.call_tool("log_session", args)
+
+        assert not (
+            await log(
+                {
+                    "sets": [
+                        {"reps": 10, "weight_kg": 40, "warmup": True},
+                        {"reps": 6, "weight_kg": 61.25, "rpe": 9},
+                    ]
+                }
+            )
+        ).is_error
+        workouts = fake_og.tokens["tok_PAIRALIC"]["state"]["workouts"]
+        warmup, work = workouts[-1]["entries"][0]["sets"]
+        assert (warmup["phase"], work["phase"]) == ("warmup", "work")
+        assert (work["w"], work["r"], work["rpe"]) == (61.25, 6, 9.0)
+
+        # No made-up reps, no "max" as zero, nothing in the future.
+        assert "how many reps" in _content_text(await log({"sets": 3, "weight_kg": 60}))
+        assert "not 'max'" in _content_text(await log({"sets": 3, "reps": "max"}))
+        assert (await log({"sets": 3, "reps": 5}, today + dt.timedelta(days=1))).is_error
+        assert len(fake_og.tokens["tok_PAIRALIC"]["state"]["workouts"]) == 1
+
+
+async def test_log_session_files_a_workout_the_way_opengym_does(
+    fit_env: tuple[FitSettings, FitStore], fake_og: FakeOpenGym
+) -> None:
+    settings, store = fit_env
+    server = create_fit_server(settings, with_auth=False, store=store)
+    today = dt.datetime.now(settings.tz).date()
+
+    async with Client(server) as client:
+        await _linked(server, client)
+
+        async def log(days_ago: int, weight: float) -> dict[str, Any]:
+            exercise = {"exercise_id": "0025", "sets": 3, "reps": 5, "weight_kg": weight}
+            args = {
+                "date": (today - dt.timedelta(days=days_ago)).isoformat(),
+                "exercises": [exercise],
+                "notes": "felt good",
+            }
+            res = await client.call_tool("log_session", args)
+            assert not res.is_error, _content_text(res)
+            return dict(json_result(res))
+
+        first = await log(0, 100)
+        assert "warning" not in await log(30, 60)
+        assert "check that the year" in (await log(365, 50))["warning"]
+        # Repeated after a lost answer: not a second workout.
+        again = await log(0, 100)
+        assert (again["status"], again["workout_id"]) == ("already_logged", first["workout_id"])
+
+        # openGym takes the last one as "last time" and reads note, start and end.
+        workouts = fake_og.tokens["tok_PAIRALIC"]["state"]["workouts"]
+        assert [w["entries"][0]["sets"][0]["w"] for w in workouts] == [50, 60, 100]
+        assert all(w["start"] <= w["end"] <= time.time() * 1000 for w in workouts)
+        assert {w["note"] for w in workouts} == {"felt good"}
+
+
+async def test_training_history_by_name_keeps_exercises_apart(
+    fit_env: tuple[FitSettings, FitStore], fake_og: FakeOpenGym
+) -> None:
+    settings, store = fit_env
+    server = create_fit_server(settings, with_auth=False, store=store)
+    async with Client(server) as client:
+        await _linked(server, client)
+        fake_og.tokens["tok_PAIRALIC"]["state"]["workouts"] = [
+            {
+                "id": "w1",
+                "d": dt.datetime.now(settings.tz).date().isoformat(),
+                "entries": [
+                    {"id": "0025", "sets": [{"w": 80, "r": 5, "done": True}]},
+                    {"id": "0047", "sets": [{"w": 60, "r": 5, "done": True}]},
+                ],
+            }
+        ]
+        res = await client.call_tool("get_training_history", {"exercise": "bench press"})
+        data = json_result(res)
+        assert data["sessions_count"] == 1
+        assert [(r["exercise_name"], r["top_weight_kg"]) for r in data["trend"]] == [
+            ("Barbell Bench Press", 80.0),
+            ("Barbell Incline Bench Press", 60.0),
+        ]

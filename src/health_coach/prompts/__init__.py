@@ -1,4 +1,4 @@
-"""Prompt texts shipped with the package (coach instructions, weekly review)."""
+"""Prompt texts shipped with the package (coach instructions, weekly review, morning plan)."""
 
 from importlib.resources import files
 

@@ -47,7 +47,7 @@ def compute_session_progress(
     sets: Sequence[Mapping[str, Any]],
     session_e1rm: float | None = None,
 ) -> SessionProgress:
-    """Compute top set, e1RM, and volume for one strength session."""
+    """Top set and volume of one strength session; its e1RM comes from v_exercise_e1rm."""
     working_sets = [
         s
         for s in sets
@@ -70,31 +70,15 @@ def compute_session_progress(
         top_reps = float(top["reps"])
 
     volume = round(
-        sum(float(s["weight_kg"]) * float(s["reps"]) for s in working_sets),
-        1,
+        sum(float(s["volume_kg"] or 0) for s in sets if not s.get("is_warmup", False)), 1
     )
-
-    e1rm = session_e1rm
-    if e1rm is None and working_sets:
-        # Fallback Epley calculation
-        best_epley: float | None = None
-        for s in working_sets:
-            reps = float(s["reps"])
-            wt = float(s["weight_kg"])
-            rir = s.get("rir")
-            if 1 <= reps <= 12 and (rir is None or float(rir) <= 3):
-                epley = wt if reps == 1 else wt * (1.0 + reps / 30.0)
-                if best_epley is None or epley > best_epley:
-                    best_epley = epley
-        if best_epley is not None:
-            e1rm = round(best_epley, 1)
 
     return SessionProgress(
         session_id=session_id,
         local_date=local_date,
         top_set_weight_kg=top_weight,
         top_set_reps=top_reps,
-        e1rm_kg=e1rm,
+        e1rm_kg=session_e1rm,
         volume_kg=volume,
     )
 

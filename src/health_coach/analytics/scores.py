@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-ALGO_VERSION = 2
+ALGO_VERSION = 3
 
 # Recovery baseline scale floors
 FLOOR_LN_HRV = 0.08
@@ -51,6 +51,7 @@ SLEEP_NEED_MIN = 360  # 6 hours
 SLEEP_NEED_MAX = 660  # 11 hours
 SLEEP_DEBT_MAX = 120  # 2 hours
 SLEEP_DEBT_DECAY = 0.75
+SLEEP_DEBT_NIGHTS = 14
 
 
 # --- 2a. Baselines --------------------------------------------------------------------
@@ -111,6 +112,10 @@ def recovery_zone(score: int | None) -> str | None:
     if score >= ZONE_YELLOW_MIN:
         return "yellow"
     return "red"
+
+
+# Slope of the curve below for an ordinary night.
+SCORE_PER_Z_AT_ZERO = 39.1
 
 
 def _score_from_z(z: float) -> int:
@@ -193,14 +198,18 @@ def calculate_recovery(
     blended_z = sum(w * z for _, _, z, w in signals) / total_weight
     score = _score_from_z(blended_z)
 
-    # Compute components with individual point impact
-    components: list[dict[str, Any]] = []
-    for name, val, z, w in signals:
-        renorm_weight = w / total_weight
-        z_sub = blended_z - renorm_weight * z
-        score_sub = _score_from_z(z_sub)
-        points = score - score_sub
+    # What each signal added or took: the way from an ordinary night to this score, split by
+    # weight and deviation, so that the points add up to it.
+    shift = score - _score_from_z(0.0)
+    parts = [w / total_weight * z for _, _, z, w in signals]
+    per_z = shift / blended_z if abs(blended_z) > 0.05 else SCORE_PER_Z_AT_ZERO
+    split = [round(per_z * part) for part in parts]
+    largest = max(range(len(parts)), key=lambda i: abs(parts[i]))
+    split[largest] += shift - sum(split)
 
+    components: list[dict[str, Any]] = []
+    for (name, val, z, w), points in zip(signals, split, strict=True):
+        renorm_weight = w / total_weight
         comp = RecoveryComponent(
             signal=name,
             value=val,
@@ -263,11 +272,10 @@ def calculate_recovery(
 
 @dataclass(frozen=True)
 class StrengthSetData:
-    reps: float | None = None
-    weight_kg: float | None = None
     rir: float | None = None
     rpe: float | None = None
     is_warmup: bool = False
+    volume_kg: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -302,29 +310,6 @@ class DayStrainResult:
     activities: list[dict[str, Any]]
 
 
-def resample_hr_1min(
-    samples: Sequence[tuple[dt.datetime, float]],
-) -> list[tuple[dt.datetime, float]]:
-    """Resample raw HR samples to 1-minute means.
-
-    A minute counts only if it has at least one sample.
-    """
-    if not samples:
-        return []
-
-    buckets: dict[dt.datetime, list[float]] = {}
-    for ts, bpm in samples:
-        minute_ts = ts.replace(second=0, microsecond=0)
-        buckets.setdefault(minute_ts, []).append(float(bpm))
-
-    sorted_minutes = sorted(buckets.keys())
-    res: list[tuple[dt.datetime, float]] = []
-    for m in sorted_minutes:
-        vals = buckets[m]
-        res.append((m, sum(vals) / len(vals)))
-    return res
-
-
 def calculate_percentile(values: Sequence[float], percentile: float) -> float:
     """Calculate the given percentile (0..100) using linear interpolation."""
     if not values:
@@ -350,7 +335,7 @@ def hrr_fraction(hr: float, rest_hr: float, hr_max: float) -> float:
 def _session_volume_srpe(session: StrengthSessionData) -> tuple[float, float]:
     """Compute (volume_kg, sRPE) for a strength session."""
     working_sets = [s for s in session.sets if not s.is_warmup]
-    volume = sum((s.reps or 0.0) * (s.weight_kg or 0.0) for s in working_sets)
+    volume = sum(s.volume_kg for s in working_sets)
 
     rpes = [float(s.rpe) for s in working_sets if s.rpe is not None]
     rirs = [float(s.rir) for s in working_sets if s.rir is not None]
@@ -493,6 +478,22 @@ def _build_activity_load(
     return act
 
 
+def _load_without_samples(
+    ex: ExerciseSessionData,
+    minute_hr: Sequence[tuple[dt.datetime, float]],
+    rest_hr: float,
+    hr_max: float,
+    sex: Literal["male", "female"] | None,
+) -> float:
+    """Cardio load of a session logged by hand with its average heart rate, because the watch
+    was off. 0 when there are samples: then the minutes themselves count."""
+    if ex.avg_hr is None or any(ex.start_ts <= ts <= ex.end_ts for ts, _ in minute_hr):
+        return 0.0
+    x = hrr_fraction(ex.avg_hr, rest_hr, hr_max)
+    minutes = ex.duration_min or (ex.end_ts - ex.start_ts).total_seconds() / 60
+    return minutes * x * banister_weight(x, sex) * hr_gate(x, inside_window=True)
+
+
 def calculate_day_strain(
     minute_hr: Sequence[tuple[dt.datetime, float]],
     rest_hr: float = DEFAULT_RESTING_HR,
@@ -539,6 +540,11 @@ def calculate_day_strain(
         elif x >= 0.50:
             zone_minutes["Z1"] += 1
 
+    unmeasured_loads = [
+        _load_without_samples(ex, minute_hr, rest_hr, hr_max, sex) for ex in exercise_sessions
+    ]
+    cardio_load += sum(unmeasured_loads)
+
     # Muscular load per strength session
     total_muscular_load = 0.0
     strength_muscular_loads: dict[Any, float] = {}
@@ -557,7 +563,7 @@ def calculate_day_strain(
     activities: list[dict[str, Any]] = []
 
     # 1. Exercise sessions
-    for ex in exercise_sessions:
+    for ex, unmeasured in zip(exercise_sessions, unmeasured_loads, strict=True):
         activities.append(
             _build_activity_load(
                 kind=ex.kind or "exercise",
@@ -568,6 +574,7 @@ def calculate_day_strain(
                 rest_hr=rest_hr,
                 hr_max=hr_max,
                 sex=sex,
+                extra_load=unmeasured,
                 fallback_avg_hr=ex.avg_hr,
                 fallback_max_hr=ex.max_hr,
             )
@@ -613,20 +620,8 @@ def calculate_day_strain(
 @dataclass(frozen=True)
 class SleepNightData:
     k: int  # 1..14 nights back
-    need: int | None
+    need: int | None  # that night's need without the debt it already carried
     actual: int | None
-
-
-@dataclass(frozen=True)
-class SleepDayResult:
-    need: int
-    actual: int | None
-    debt: int
-    performance: int | None
-    efficiency: int | None
-    consistency: int | None
-    planned_bedtime: dt.datetime | None
-    planned_wake: dt.datetime | None
 
 
 def calculate_sleep_debt(
@@ -636,21 +631,22 @@ def calculate_sleep_debt(
     """Calculate accumulated sleep debt over k = 1..14 nights.
 
     debt = min(120, sum_k 0.75^(k-1) * max(0, need(D-k) - actual(D-k)) / sum_k 0.75^(k-1))
-    over nights that have both values.
+    where a night without data counts as slept enough. Leaving it out of the mean instead made
+    one short night after a gap, or the first with a new watch, a debt of up to two hours.
+
+    need(D-k) leaves out the debt that night's need carried. With it, a debt fed itself:
+    ten minutes too little every night grew to the two-hour cap, and one short night
+    was never paid off.
     """
     numerator = 0.0
-    denominator = 0.0
+    denominator = sum(SLEEP_DEBT_DECAY**k for k in range(SLEEP_DEBT_NIGHTS))
     for night in history:
         if night.actual is None:
             continue
         effective_need = float(night.need if night.need is not None else base_need)
         deficit = max(0.0, effective_need - float(night.actual))
-        weight = SLEEP_DEBT_DECAY ** (night.k - 1)
-        numerator += weight * deficit
-        denominator += weight
+        numerator += SLEEP_DEBT_DECAY ** (night.k - 1) * deficit
 
-    if denominator <= 0:
-        return 0
     return min(SLEEP_DEBT_MAX, round(numerator / denominator))
 
 
@@ -684,19 +680,12 @@ def calculate_sleep_consistency(
 def calculate_bedtime_plan(
     today_date: dt.date,
     tz: ZoneInfo,
-    base_need: int,
-    debt_with_last_night: int,
-    today_strain: float | None = None,
-    today_naps: int = 0,
+    need_tonight: int,
     recent_efficiencies: Sequence[float] = (),
     recent_wake_times: Sequence[dt.time] = (),
     alarm_time: dt.time | None = None,
 ) -> tuple[dt.datetime, dt.datetime]:
     """Calculate (planned_bedtime, planned_wake) for tonight."""
-    strain_bonus = max(0.0, (today_strain or 0.0) - 7.0) * 3.0
-    raw_need_tonight = base_need + debt_with_last_night + round(strain_bonus) - today_naps
-    need_tonight = max(SLEEP_NEED_MIN, min(SLEEP_NEED_MAX, raw_need_tonight))
-
     if recent_efficiencies:
         valid_effs = [e / 100.0 for e in recent_efficiencies if e > 0]
         mean_eff = sum(valid_effs) / len(valid_effs) if valid_effs else 0.90
@@ -717,5 +706,6 @@ def calculate_bedtime_plan(
 
     tomorrow = today_date + dt.timedelta(days=1)
     wake_dt = dt.datetime.combine(tomorrow, dt.time(0, 0), tz) + dt.timedelta(minutes=wake_min)
-    bedtime_dt = wake_dt - dt.timedelta(minutes=in_bed_min)
+    # Through UTC: on local times this would be an hour off on the nights the clocks change.
+    bedtime_dt = (wake_dt.astimezone(dt.UTC) - dt.timedelta(minutes=in_bed_min)).astimezone(tz)
     return bedtime_dt, wake_dt

@@ -1,7 +1,7 @@
-"""Pure unit tests for healthspan factor curves, Gompertz rule of thumb, and pace of aging."""
+"""Pure unit tests for healthspan factor curves and the change over a quarter."""
 
-import datetime as dt
 import math
+from typing import Any
 
 import pytest
 
@@ -10,17 +10,16 @@ from health_coach.analytics.healthspan import (
     FactorResult,
     body_composition_factor,
     calculate_healthspan,
-    calculate_pace_of_aging,
+    cardio_factors,
+    change_over_quarter,
     get_vo2max_ref,
     hr_to_years,
     interpolate_log_hr,
-    moderate_activity_factor,
     resting_hr_factor,
     sleep_duration_factor,
     sleep_regularity_factor,
     steps_factor,
     strength_training_factor,
-    vigorous_activity_factor,
     vo2max_factor,
 )
 
@@ -97,34 +96,27 @@ def test_curve_2_sleep_duration() -> None:
     assert f_10h.years == 3.0
 
 
-def test_curve_3_moderate_activity() -> None:
-    # Anchors: 0 -> 1.25, 75 -> 1.00, 150 -> 0.85, 300 -> 0.78
-    f_0 = moderate_activity_factor(0.0)
-    assert f_0.hr == 1.25
-    assert f_0.years == pytest.approx(2.6, abs=1e-1)
+def test_curve_3_and_4_cardio() -> None:
+    # Anchors: 0 -> 1.25, 75 -> 1.00, 150 -> 0.85, 300 -> 0.78 moderate minutes
+    for moderate, vigorous, years in (
+        (0.0, 0.0, 2.6),
+        (75.0, 0.0, 0.0),
+        (150.0, 0.0, -1.9),
+        (0.0, 75.0, -1.9),  # a vigorous minute counts twice
+        (100.0, 25.0, -1.9),
+        (400.0, 100.0, -2.9),  # no more than one factor can give
+    ):
+        mod, vig = cardio_factors(moderate, vigorous)
+        assert (mod.value, vig.value) == (moderate, vigorous)
+        assert mod.years == pytest.approx(years, abs=1e-1)
+        assert vig.years is None and vig.counted_in == mod.key
 
-    f_150 = moderate_activity_factor(150.0)
-    assert f_150.hr == 0.85
-    assert f_150.years == pytest.approx(-1.9, abs=1e-1)
+        res = calculate_healthspan([mod, vig])
+        assert res.factors_with_data == 2
+        assert res.delta_years == pytest.approx(years, abs=1e-1)
 
-    f_400 = moderate_activity_factor(400.0)
-    assert f_400.hr == 0.78
-    assert f_400.years == pytest.approx(-2.9, abs=1e-1)
-
-
-def test_curve_4_vigorous_activity() -> None:
-    # Anchors: 0 -> 1.05, 20 -> 1.00, 75 -> 0.85, 150 -> 0.80
-    f_0 = vigorous_activity_factor(0.0)
-    assert f_0.hr == 1.05
-    assert f_0.years == pytest.approx(0.6, abs=1e-1)
-
-    f_20 = vigorous_activity_factor(20.0)
-    assert f_20.hr == 1.00
-    assert f_20.years == 0.0
-
-    f_75 = vigorous_activity_factor(75.0)
-    assert f_75.hr == 0.85
-    assert f_75.years == pytest.approx(-1.9, abs=1e-1)
+    assert not any(f.has_data for f in cardio_factors(150.0, 75.0, weeks_count=3))
+    assert not any(f.has_data for f in cardio_factors(None, None))
 
 
 def test_curve_5_strength_training() -> None:
@@ -260,35 +252,27 @@ def test_missing_factors_count() -> None:
     assert f_none.years is None
 
 
-def test_pace_of_aging() -> None:
-    # Fewer than 8 values returns None
-    assert calculate_pace_of_aging([0.0] * 7) is None
+def _stored(**years: float | None) -> list[dict[str, Any]]:
+    return [{"key": k, "years": y, "has_data": y is not None} for k, y in years.items()]
 
-    # Constant deltas (no change over time) -> slope 0 -> pace 1.0
-    const_deltas = [-2.0] * 12
-    assert calculate_pace_of_aging(const_deltas) == pytest.approx(1.0, abs=1e-3)
 
-    # Weekly delta decreasing by 0.2 / 52 per week -> delta decreases by 0.2 per calendar year
-    # slope = -0.2 -> pace = 1 + (-0.2) = 0.8
-    step = -0.2 / 52.0
-    series = [-2.0 + i * step for i in range(26)]
-    pace = calculate_pace_of_aging(series)
-    assert pace is not None
-    assert math.isclose(pace, 0.8, rel_tol=1e-4)
+def test_change_over_quarter_compares_shared_factors() -> None:
+    before = _stored(a=-0.5, b=0.4, c=0.0, d=-1.0, vo2max=None)
+    # vo2max has just started having data: no step in the change.
+    now = _stored(a=-0.9, b=-0.1, c=0.0, d=-1.0, vo2max=-3.0)
+    change = change_over_quarter(now, before)
+    assert change is not None
+    assert change.years == -0.9
+    assert change.clear
 
-    # Extreme slope clamped to [0.5, 1.5]
-    fast_younger = [0.0 - i * 2.0 for i in range(10)]
-    assert calculate_pace_of_aging(fast_younger) == 0.5
 
-    fast_older = [0.0 + i * 2.0 for i in range(10)]
-    assert calculate_pace_of_aging(fast_older) == 1.5
-
-    # With date tuples
-    start_date = dt.date(2026, 1, 5)
-    date_series = [(start_date + dt.timedelta(weeks=i), -2.0 + i * step) for i in range(26)]
-    date_pace = calculate_pace_of_aging(date_series)
-    assert date_pace is not None
-    assert math.isclose(date_pace, 0.8, rel_tol=1e-2)
+def test_change_over_quarter_marks_noise() -> None:
+    before = _stored(a=-0.5, b=0.4, c=0.0, d=-1.0)
+    change = change_over_quarter(_stored(a=-0.9, b=0.2, c=0.0, d=-1.0), before)
+    assert change is not None
+    assert change.years == -0.6
+    assert not change.clear
+    assert change_over_quarter(before[:3], before) is None
 
 
 def test_healthspan_aggregator_clamping_and_age() -> None:

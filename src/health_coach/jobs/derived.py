@@ -5,13 +5,12 @@ import logging
 
 from sqlalchemy import Engine, text
 
-from health_coach.analytics.tdee import estimate_from_db
+from health_coach.analytics.tdee import WINDOW_DAYS, estimate_from_db
 from health_coach.ingest import state
 from health_coach.mcp_server.common import rnd
 
 log = logging.getLogger(__name__)
 
-WINDOW_DAYS = 21
 AUDIT_RETENTION_DAYS = 180
 
 _UPSERT_TDEE = """

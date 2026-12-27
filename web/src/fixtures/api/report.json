@@ -104,6 +104,41 @@
     }
   ],
   "workouts_count": 1,
+  "goals": [
+    {
+      "id": 1,
+      "name": "Váha 84 kg",
+      "metric": "weight_kg",
+      "target_value": 84,
+      "deadline": "2026-12-24",
+      "start": 81.0,
+      "current": 81.9,
+      "last_reading": "2026-10-25",
+      "pct": 28,
+      "per_week": 0.28,
+      "projected": 84.3,
+      "projected_range": [
+        84.3,
+        84.3
+      ],
+      "on_pace": "yes"
+    },
+    {
+      "id": 2,
+      "name": "Dřep 140 kg",
+      "metric": "e1rm_kg",
+      "target_value": 140,
+      "deadline": null,
+      "start": null,
+      "current": null,
+      "last_reading": null,
+      "pct": null,
+      "per_week": null,
+      "projected": null,
+      "projected_range": null,
+      "on_pace": null
+    }
+  ],
   "coach_review": {
     "id": 1,
     "ts": "2026-10-25T08:00+01:00",

@@ -3,11 +3,26 @@ import { apiFetch, apiSend } from "../api";
 import { EmptyState } from "../components/EmptyState";
 import { Header } from "../components/Header";
 import { Skeleton } from "../components/Skeleton";
-import { addDays, formatDateCzech, formatTime } from "../helpers";
+import { addDays, formatDateCzech, formatDecimal, formatTime } from "../helpers";
 import { JournalEntry, JournalOption, JournalResponse } from "../types";
+import { STALE_AFTER_MS } from "../useApiData";
 
 interface JournalScreenProps {
   date: string;
+}
+
+// Singular, 2 to 4 (and fractions), 5 and more.
+const UNIT_FORMS: Record<string, [string, string, string]> = {
+  nápoje: ["nápoj", "nápoje", "nápojů"],
+  šálky: ["šálek", "šálky", "šálků"],
+};
+
+/** "1 nápoj", "2 nápoje", "5 nápojů" or "1,5 nápoje". */
+export function amountText(amount: number, unit: string): string {
+  const [one, few, many] = UNIT_FORMS[unit] ?? [unit, unit, unit];
+  const whole = Number.isInteger(amount);
+  const form = !whole ? few : amount === 1 ? one : amount >= 2 && amount <= 4 ? few : many;
+  return `${whole ? amount : formatDecimal(amount, 1)} ${form}`;
 }
 
 const SAVE_ERROR = "Nepodařilo se uložit, zkus to znovu";
@@ -84,9 +99,12 @@ export function JournalScreen({ date }: JournalScreenProps) {
   const [saving, setSaving] = useState<Record<string, boolean>>({});
   const timersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const pendingSavesRef = useRef<Record<string, () => Promise<void>>>({});
+  // The amount the server holds while stepper taps wait for their save.
+  const savedAmountRef = useRef<Record<string, number | null>>({});
   const seqRef = useRef<Record<string, number>>({});
   const inFlightRef = useRef<Record<string, Promise<unknown> | null>>({});
   const loadSeqRef = useRef(0);
+  const loadedAtRef = useRef(0);
 
   // logDate null loads the server's default, yesterday's evening.
   const loadData = async (logDate: string | null, isRef = false) => {
@@ -97,6 +115,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
     const query = logDate ? `&log_date=${logDate}` : "";
     const res = await apiFetch<JournalResponse>(`/api/journal?days=60${query}`);
     if (seq !== loadSeqRef.current) return; // a later switch or refresh owns the screen
+    loadedAtRef.current = res.data && !res.isOffline ? Date.now() : 0;
     if (res.data) {
       setData(res.data);
     }
@@ -104,6 +123,8 @@ export function JournalScreen({ date }: JournalScreenProps) {
     setLoading(false);
     setRefreshing(false);
   };
+
+  const refresh = () => loadData(pendingDate ?? data?.log_date ?? null, true);
 
   // Stepper changes wait for a debounce; send them now so a day switch or leaving the
   // screen does not drop them.
@@ -116,8 +137,30 @@ export function JournalScreen({ date }: JournalScreenProps) {
 
   useEffect(() => {
     loadData(null);
-    return flushPendingSaves;
+    // The phone may close an app in the background before the debounce runs out.
+    const flushInBackground = () => {
+      if (document.visibilityState === "hidden") flushPendingSaves();
+    };
+    document.addEventListener("visibilitychange", flushInBackground);
+    return () => {
+      document.removeEventListener("visibilitychange", flushInBackground);
+      flushPendingSaves();
+    };
   }, [date]);
+
+  // Entries the coach logged while the app was in the background.
+  useEffect(() => {
+    const reloadOld = () => {
+      if (document.visibilityState === "hidden") return;
+      if (Date.now() - loadedAtRef.current >= STALE_AFTER_MS) refresh();
+    };
+    document.addEventListener("visibilitychange", reloadOld);
+    window.addEventListener("online", reloadOld);
+    return () => {
+      document.removeEventListener("visibilitychange", reloadOld);
+      window.removeEventListener("online", reloadOld);
+    };
+  });
 
   const changeDay = (delta: number) => {
     if (!data) return;
@@ -258,7 +301,9 @@ export function JournalScreen({ date }: JournalScreenProps) {
     const newAmount = Math.max(1, Math.round(currentAmount + delta));
     if (newAmount === currentAmount) return;
 
-    const prevAmount = activeEntry.amount;
+    if (!timersRef.current[opt.behavior]) {
+      savedAmountRef.current[opt.behavior] = activeEntry.amount;
+    }
     const setAmount = (amount: number | null) =>
       updateEntries(logDate, (entries) =>
         entries.map((e) => (e.behavior === opt.behavior ? { ...e, amount } : e))
@@ -301,7 +346,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
 
       if (res.error || !res.data) {
         // Roll back ONLY this behavior's amount
-        setAmount(prevAmount);
+        setAmount(savedAmountRef.current[opt.behavior]);
         setSaveError(SAVE_ERROR);
       } else {
         const resData = res.data;
@@ -322,7 +367,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
         backHref="/trendy"
         backLabel="Zpět na Trendy"
         asOf={data?.as_of}
-        onRefresh={() => loadData(pendingDate ?? data?.log_date ?? null, true)}
+        onRefresh={refresh}
         isRefreshing={refreshing}
       />
 
@@ -392,6 +437,12 @@ export function JournalScreen({ date }: JournalScreenProps) {
 
                     // While another day loads, the chips still show this one: lock them.
                     const isSaving = Boolean(saving[opt.behavior]) || switching;
+                    // "Nothing" is only for an evening without habits.
+                    const isLocked =
+                      isSaving ||
+                      (opt.behavior === "none" &&
+                        !isActive &&
+                        data.entries.some((e) => e.active && e.behavior !== "none"));
 
                     if (isActive && opt.unit) {
                       return (
@@ -461,7 +512,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
                                 whiteSpace: "nowrap",
                               }}
                             >
-                              {amount} {opt.unit}
+                              {amountText(amount, opt.unit)}
                             </span>
                             <button
                               type="button"
@@ -496,7 +547,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
                         key={opt.behavior}
                         type="button"
                         aria-pressed={isActive}
-                        disabled={isSaving}
+                        disabled={isLocked}
                         onClick={() => handleToggle(opt)}
                         style={{
                           fontSize: "13px",
@@ -506,7 +557,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
                           minWidth: "44px",
                           borderRadius: "999px",
                           border: "none",
-                          cursor: isSaving ? "default" : "pointer",
+                          cursor: isLocked ? "default" : "pointer",
                           background: isActive ? "#1F3550" : "#1D2127",
                           color: isActive ? "#CFE4FF" : "#9BA3AF",
                           display: "inline-flex",
@@ -583,7 +634,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
                 const isPositive = diff > 0;
                 const absPct = Math.min(100, Math.round((Math.abs(diff) / 15) * 100));
                 const sign = isPositive ? "+" : "−";
-                const labelColor = isPositive ? "#7DB8FF" : "#FFB15C";
+                const labelColor = !ins.clear ? "#9BA3AF" : isPositive ? "#7DB8FF" : "#FFB15C";
 
                 return (
                   <div
@@ -625,7 +676,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
                               width: `${absPct}%`,
                               height: "8px",
                               borderRadius: "4px 0 0 4px",
-                              background: "#FFB15C",
+                              background: ins.clear ? "#FFB15C" : "#5C636D",
                             }}
                           />
                         )}
@@ -637,7 +688,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
                               width: `${absPct}%`,
                               height: "8px",
                               borderRadius: "0 4px 4px 0",
-                              background: "#4D9BE8",
+                              background: ins.clear ? "#4D9BE8" : "#5C636D",
                             }}
                           />
                         )}
@@ -646,6 +697,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
 
                     <span style={{ fontSize: "12px", color: "#9BA3AF" }}>
                       {ins.with_count} dní s · {ins.without_count} bez
+                      {!ins.clear && ` · může být náhoda (do ±${ins.margin_pp} %)`}
                     </span>
                   </div>
                 );
@@ -658,6 +710,7 @@ export function JournalScreen({ date }: JournalScreenProps) {
 
             <div style={{ fontSize: "12px", color: "#9BA3AF", paddingTop: "4px" }}>
               Rozdíl průměrné recovery další den s návykem a bez něj. Ukazuje se, až má návyk aspoň 5 dní s i bez.
+              Večer bez návyků zapiš jako „Nic z toho“, jinak se nepočítá.
             </div>
           </div>
 

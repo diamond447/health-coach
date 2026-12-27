@@ -27,7 +27,6 @@ from health_coach.analytics.scores import (
     hr_gate,
     muscular_band,
     recovery_zone,
-    resample_hr_1min,
     robust_baseline,
 )
 
@@ -135,7 +134,7 @@ def test_recovery_missing_inputs_renormalise_and_points_sum() -> None:
     # Points sum to score - 57 when single component
     assert res.components[0]["points"] == res.score - 57
 
-    # Multiple components: points roughly sum to score - 57
+    # Multiple components: points sum to score - 57
     res_multi = calculate_recovery(
         hrv_rmssd=58.0,
         resting_hr=58.0,
@@ -148,7 +147,24 @@ def test_recovery_missing_inputs_renormalise_and_points_sum() -> None:
     assert res_multi.zone == "green"
     total_points = sum(c["points"] for c in res_multi.components)
     delta_from_baseline = res_multi.score - 57
-    assert abs(total_points - delta_from_baseline) <= 6
+    assert total_points == delta_from_baseline
+
+
+@pytest.mark.parametrize("shift", [-6.0, -2.0, -0.4, 0.0, 0.02, 0.5, 2.0, 6.0])
+def test_points_and_an_ordinary_night_add_up_to_the_score(shift: float) -> None:
+    """The recovery screen lists them under each other; -17, -12, -2 and -1 next to a 10 do not
+    explain where the other fifteen went."""
+    res = calculate_recovery(
+        hrv_rmssd=50.0 * (1 + shift / 10),
+        resting_hr=60.0 - shift,
+        breathing_rate=14.5,
+        sleep_performance=85.0 + 2 * shift,
+        hrv_baseline=(math.log(50.0), 0.20),
+        rhr_baseline=(60.0, 3.0),
+        breathing_baseline=(14.0, 1.0),
+    )
+    assert res is not None
+    assert 57 + sum(c["points"] for c in res.components) == res.score
 
 
 def test_recovery_zones_and_flags() -> None:
@@ -251,21 +267,6 @@ def test_banister_weight_sex_differences() -> None:
     assert pytest.approx(none_y, rel=1e-3) == 0.5 * (male_y + female_y)
 
 
-def test_resample_hr_1min() -> None:
-    t0 = dt.datetime(2026, 10, 25, 10, 0, 0, tzinfo=UTC)
-    raw = [
-        (t0 + dt.timedelta(seconds=0), 120.0),
-        (t0 + dt.timedelta(seconds=20), 130.0),
-        (t0 + dt.timedelta(seconds=40), 140.0),
-        # Next minute
-        (t0 + dt.timedelta(seconds=65), 150.0),
-    ]
-    resampled = resample_hr_1min(raw)
-    assert len(resampled) == 2
-    assert resampled[0] == (t0, 130.0)
-    assert resampled[1] == (t0 + dt.timedelta(minutes=1), 150.0)
-
-
 def test_muscular_load_and_caps() -> None:
     # 90th percentile caps with minimums
     hist_sess = [
@@ -274,7 +275,7 @@ def test_muscular_load_and_caps() -> None:
             name="Session A",
             duration_min=60,
             sets=[
-                StrengthSetData(reps=10, weight_kg=100, rpe=8, is_warmup=False),  # 1000 kg
+                StrengthSetData(volume_kg=1000, rpe=8, is_warmup=False),  # 1000 kg
             ],
         )
     ]
@@ -288,9 +289,9 @@ def test_muscular_load_and_caps() -> None:
         name="Heavy bench",
         duration_min=60,
         sets=[
-            StrengthSetData(reps=10, weight_kg=100, is_warmup=True),  # warmup: excluded
-            StrengthSetData(reps=10, weight_kg=100, rpe=8, is_warmup=False),  # 1000 kg
-            StrengthSetData(reps=10, weight_kg=100, rpe=8, is_warmup=False),  # 1000 kg
+            StrengthSetData(volume_kg=1000, is_warmup=True),  # warmup: excluded
+            StrengthSetData(volume_kg=1000, rpe=8, is_warmup=False),  # 1000 kg
+            StrengthSetData(volume_kg=1000, rpe=8, is_warmup=False),  # 1000 kg
         ],
     )
     vol, srpe, m_load, score = calculate_session_muscular_load(sess, cap_vol=5000.0, cap_srpe=480.0)
@@ -378,7 +379,7 @@ def test_day_strain_end_to_end() -> None:
         end_ts=t0 + dt.timedelta(minutes=45),
         duration_min=45,
         sets=[
-            StrengthSetData(reps=10, weight_kg=100, rpe=8, is_warmup=False),
+            StrengthSetData(volume_kg=1000, rpe=8, is_warmup=False),
         ],
     )
     res_st = calculate_day_strain(
@@ -400,22 +401,49 @@ def test_day_strain_end_to_end() -> None:
 
 
 def test_sleep_debt_exponential_decay() -> None:
-    # 3 nights back with deficit: night 1 has 60 min deficit, night 2 has 60 min deficit
-    history = [
-        SleepNightData(k=1, need=480, actual=420),  # deficit 60, weight 1.0
-        SleepNightData(k=2, need=480, actual=420),  # deficit 60, weight 0.75
-    ]
-    debt = calculate_sleep_debt(history, base_need=480)
-    # (1.0*60 + 0.75*60) / (1.0 + 0.75) = 60
-    assert debt == 60
+    fortnight = [SleepNightData(k=k, need=480, actual=420) for k in range(1, 15)]
+    assert calculate_sleep_debt(fortnight, base_need=480) == 60
 
-    # Night with zero actual (e.g. missing) is skipped
-    history_with_missing = [
-        SleepNightData(k=1, need=480, actual=None),
-        SleepNightData(k=2, need=480, actual=420),
-    ]
-    debt2 = calculate_sleep_debt(history_with_missing, base_need=480)
-    assert debt2 == 60
+    # The recent nights weigh the most
+    recent = [SleepNightData(k=k, need=480, actual=420 if k <= 2 else 480) for k in range(1, 15)]
+    old = [SleepNightData(k=k, need=480, actual=420 if k > 12 else 480) for k in range(1, 15)]
+    assert calculate_sleep_debt(recent, base_need=480) == 27  # 60 * 1.75 / 3.93
+    assert calculate_sleep_debt(old, base_need=480) == 1
+
+
+def test_one_short_night_after_a_gap_is_not_a_debt_of_hours() -> None:
+    first = [SleepNightData(k=1, need=480, actual=330)]
+    with_gap = [*first, *(SleepNightData(k=k, need=None, actual=None) for k in range(2, 15))]
+    assert calculate_sleep_debt(first, base_need=480) == 38  # 150 / 3.93, used to be 120
+    assert calculate_sleep_debt(with_gap, base_need=480) == 38
+
+
+def _debts(nights: list[int], strain: float = 7.0) -> list[int]:
+    """The debt before each night, fed with the needs the days before it stored."""
+    history: list[tuple[int, int]] = []  # (need without debt, actual)
+    debts: list[int] = []
+    for actual in nights:
+        debt = calculate_sleep_debt(
+            [
+                SleepNightData(k=k, need=need, actual=slept)
+                for k, (need, slept) in enumerate(reversed(history[-14:]), start=1)
+            ],
+            base_need=480,
+        )
+        debts.append(debt)
+        need = calculate_sleep_need(base=480, debt=debt, prev_strain=strain)
+        history.append((need - debt, actual))
+    return debts
+
+
+def test_a_small_nightly_shortfall_stays_a_small_debt() -> None:
+    assert _debts([470] * 60)[-1] == 10
+
+
+def test_one_short_night_is_paid_off() -> None:
+    debts = _debts([480] * 5 + [300] + [480] * 30)
+    assert debts[6] > 30
+    assert debts[-1] == 0
 
 
 def test_sleep_need_clamping_and_strain_bonus() -> None:
@@ -453,10 +481,7 @@ def test_bedtime_plan() -> None:
     bedtime, wake = calculate_bedtime_plan(
         today_date=today_date,
         tz=PRAGUE,
-        base_need=480,
-        debt_with_last_night=20,
-        today_strain=10.0,
-        today_naps=0,
+        need_tonight=calculate_sleep_need(base=480, debt=20, prev_strain=10.0),
         recent_efficiencies=[90.0],
         recent_wake_times=[dt.time(7, 0)],
     )
@@ -474,10 +499,7 @@ def test_bedtime_plan_with_alarm_time() -> None:
     bedtime, wake = calculate_bedtime_plan(
         today_date=today_date,
         tz=PRAGUE,
-        base_need=480,
-        debt_with_last_night=0,
-        today_strain=0.0,
-        today_naps=0,
+        need_tonight=480,
         recent_efficiencies=[100.0],
         recent_wake_times=[dt.time(8, 0), dt.time(8, 30)],
         alarm_time=dt.time(6, 15),
@@ -488,3 +510,45 @@ def test_bedtime_plan_with_alarm_time() -> None:
     # With 100% efficiency and 480 min need (8h), bedtime is 22:15 on previous night
     assert bedtime == wake - dt.timedelta(minutes=480)
     assert bedtime.hour == 22 and bedtime.minute == 15
+
+
+@pytest.mark.parametrize(
+    ("day", "bedtime_utc"),
+    [
+        (dt.date(2026, 3, 28), dt.datetime(2026, 3, 28, 21, 0, tzinfo=dt.UTC)),  # 22:00 CET
+        (dt.date(2026, 10, 24), dt.datetime(2026, 10, 24, 22, 0, tzinfo=dt.UTC)),  # 0:00 CEST
+    ],
+)
+def test_bedtime_plan_on_the_nights_the_clocks_change(
+    day: dt.date, bedtime_utc: dt.datetime
+) -> None:
+    bedtime, wake = calculate_bedtime_plan(
+        today_date=day,
+        tz=PRAGUE,
+        need_tonight=480,
+        recent_efficiencies=[100.0],
+        alarm_time=dt.time(7, 0),
+    )
+    assert wake.hour == 7
+    assert bedtime == bedtime_utc
+    assert wake.timestamp() - bedtime.timestamp() == 480 * 60
+
+
+def test_session_logged_by_hand_counts_by_its_average_heart_rate() -> None:
+    """The watch was off for the hour: 60 minutes at 150 bpm are worth the same either way."""
+    start = dt.datetime(2026, 10, 10, 18, 0, tzinfo=dt.UTC)
+    by_hand = ExerciseSessionData(
+        id=1,
+        kind="exercise",
+        name="bjj",
+        start_ts=start,
+        end_ts=start + dt.timedelta(minutes=60),
+        duration_min=60,
+        avg_hr=150,
+    )
+    morning = [(start.replace(hour=7), 60.0)]
+    samples = [(start + dt.timedelta(minutes=i), 150.0) for i in range(60)]
+    without = calculate_day_strain(minute_hr=morning, exercise_sessions=[by_hand])
+    measured = calculate_day_strain(minute_hr=morning + samples, exercise_sessions=[by_hand])
+    assert without.strain == measured.strain > 10
+    assert without.activities[0]["strain"] == measured.activities[0]["strain"] > 10

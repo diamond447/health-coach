@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import Connection, text
 
+from health_coach.healthspan import quarter_change
 from health_coach.mcp_server import quality
 
 
@@ -14,7 +15,7 @@ def query_healthspan(conn: Connection, weeks: int = 26) -> dict[str, Any]:
     """Return healthspan summary, factor breakdown, and history sparkline data."""
     rows = conn.execute(
         text(
-            "SELECT week_start, delta_years, pace, factors, factors_with_data, age, algo_version "
+            "SELECT week_start, delta_years, factors, factors_with_data, age, algo_version "
             "FROM healthspan_weekly ORDER BY week_start DESC LIMIT :w"
         ),
         {"w": weeks},
@@ -25,7 +26,7 @@ def query_healthspan(conn: Connection, weeks: int = 26) -> dict[str, Any]:
             "has_enough_data": False,
             "latest": None,
             "history": [],
-            "as_of": quality.as_of(conn),
+            "as_of": quality.watch_as_of(conn),
         }
 
     asc_rows = list(reversed(rows))
@@ -59,7 +60,7 @@ def query_healthspan(conn: Connection, weeks: int = 26) -> dict[str, Any]:
     latest = {
         "week_start": latest_row.week_start.isoformat(),
         "delta_years": delta_val,
-        "pace": float(latest_row.pace) if latest_row.pace is not None else None,
+        "change": quarter_change(conn, latest_row.week_start),
         "age": age_val,
         "biological_age": bio_age,
         "factors_with_data": latest_row.factors_with_data,
@@ -71,5 +72,5 @@ def query_healthspan(conn: Connection, weeks: int = 26) -> dict[str, Any]:
         "has_enough_data": has_enough_data,
         "latest": latest,
         "history": history,
-        "as_of": quality.as_of(conn),
+        "as_of": quality.watch_as_of(conn),
     }

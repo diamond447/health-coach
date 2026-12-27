@@ -1,4 +1,4 @@
-"""Worker job for weekly estimated biological age (healthspan) and pace of aging."""
+"""Worker job for weekly estimated biological age (healthspan)."""
 
 from __future__ import annotations
 
@@ -6,24 +6,21 @@ import datetime as dt
 import json
 import logging
 import statistics
-from typing import Any
 
 from sqlalchemy import Connection, Engine, text
 
 from health_coach.analytics.healthspan import (
     ALGO_VERSION,
-    TOTAL_YEARS_CLAMP,
     FactorResult,
     HealthspanResult,
     body_composition_factor,
     calculate_healthspan,
-    moderate_activity_factor,
+    cardio_factors,
     resting_hr_factor,
     sleep_duration_factor,
     sleep_regularity_factor,
     steps_factor,
     strength_training_factor,
-    vigorous_activity_factor,
     vo2max_factor,
 )
 from health_coach.config import Settings, get_settings
@@ -35,27 +32,20 @@ log = logging.getLogger(__name__)
 
 _UPSERT_HEALTHSPAN_WEEKLY = """
 INSERT INTO healthspan_weekly (
-    week_start, delta_years, pace, factors, factors_with_data, age,
+    week_start, delta_years, factors, factors_with_data, age,
     algo_version, source, created_at, updated_at
 ) VALUES (
-    :week_start, :delta_years, :pace, CAST(:factors AS jsonb), :factors_with_data, :age,
+    :week_start, :delta_years, CAST(:factors AS jsonb), :factors_with_data, :age,
     :algo_version, 'worker', now(), now()
 ) ON CONFLICT (week_start) DO UPDATE SET
     delta_years = EXCLUDED.delta_years,
-    pace = EXCLUDED.pace,
+    pace = NULL,
     factors = EXCLUDED.factors,
     factors_with_data = EXCLUDED.factors_with_data,
     age = EXCLUDED.age,
     algo_version = EXCLUDED.algo_version,
     updated_at = now()
 """
-
-
-def _keys_with_data(factors: Any) -> set[str]:
-    """Keys of the stored factors (healthspan_weekly.factors) that had data."""
-    if isinstance(factors, str):
-        factors = json.loads(factors)
-    return {f["key"] for f in factors or [] if f.get("has_data") and f.get("years") is not None}
 
 
 def _to_week_start(d: dt.date) -> dt.date:
@@ -68,8 +58,12 @@ def compute_healthspan_for_week(
     week_start: dt.date,
     settings: Settings | None = None,
 ) -> HealthspanResult:
-    """Compute and persist healthspan for a single Monday-aligned week_start."""
+    """Compute and persist healthspan for a single Monday-aligned week_start.
+
+    Only finished days count: the job runs at 05:00, when today has next to no steps or
+    activity yet."""
     app_settings = settings or get_settings()
+    yesterday = dt.datetime.now(app_settings.tz).date() - dt.timedelta(days=1)
     profile = load_profile(conn, app_settings)
 
     # Align to Monday
@@ -77,7 +71,7 @@ def compute_healthspan_for_week(
 
     # Trailing 26-week window: Monday of (W - 25 weeks) to Sunday of W
     window_start = week_start - dt.timedelta(weeks=25)
-    window_end = week_start + dt.timedelta(days=6)
+    window_end = min(week_start + dt.timedelta(days=6), yesterday)
 
     # Trailing 8-week window: Monday of (W - 7 weeks) to Sunday of W
     window_8_start = week_start - dt.timedelta(weeks=7)
@@ -100,13 +94,14 @@ def compute_healthspan_for_week(
     sleep_duration_vals: list[float] = []
     sleep_duration_weeks: set[dt.date] = set()
 
-    mod_minutes_by_week: dict[dt.date, int] = {}
-    vig_minutes_by_week: dict[dt.date, int] = {}
-    tracked_score_weeks: set[dt.date] = set()
+    # Days with a measured heart rate; the others have no zone minutes at all.
+    mod_minutes: list[int] = []
+    vig_minutes: list[int] = []
+    activity_weeks: set[dt.date] = set()
+    first_day: dt.date | None = None
 
     for r in score_rows:
         w = _to_week_start(r.local_date)
-        tracked_score_weeks.add(w)
 
         if r.sleep_consistency is not None:
             sleep_consistency_vals.append(float(r.sleep_consistency))
@@ -128,8 +123,10 @@ def compute_healthspan_for_week(
             z3 = int(zm.get("Z3") or 0)
             z4 = int(zm.get("Z4") or 0)
             z5 = int(zm.get("Z5") or 0)
-            mod_minutes_by_week[w] = mod_minutes_by_week.get(w, 0) + (z1 + z2 + z3)
-            vig_minutes_by_week[w] = vig_minutes_by_week.get(w, 0) + (z4 + z5)
+            mod_minutes.append(z1 + z2 + z3)
+            vig_minutes.append(z4 + z5)
+            activity_weeks.add(w)
+            first_day = first_day or r.local_date
 
     # Factor 1: Sleep regularity
     mean_sleep_reg = (
@@ -151,20 +148,15 @@ def compute_healthspan_for_week(
         weeks_count=len(sleep_duration_weeks),
     )
 
-    # Factor 3: Moderate activity
-    activity_weeks_count = len(tracked_score_weeks)
-    mean_mod_mins: float | None = None
-    if activity_weeks_count > 0:
-        total_mod = sum(mod_minutes_by_week.get(w, 0) for w in tracked_score_weeks)
-        mean_mod_mins = total_mod / activity_weeks_count
-    f_mod_act = moderate_activity_factor(mean_mod_mins, weeks_count=activity_weeks_count)
-
-    # Factor 4: Vigorous activity
-    mean_vig_mins: float | None = None
-    if activity_weeks_count > 0:
-        total_vig = sum(vig_minutes_by_week.get(w, 0) for w in tracked_score_weeks)
-        mean_vig_mins = total_vig / activity_weeks_count
-    f_vig_act = vigorous_activity_factor(mean_vig_mins, weeks_count=activity_weeks_count)
+    # Factors 3 and 4: Moderate and vigorous activity. Minutes per measured day times
+    # seven, so neither the current week nor days without the band count as days without
+    # movement.
+    activity_weeks_count = len(activity_weeks)
+    mean_mod_mins = 7.0 * sum(mod_minutes) / len(mod_minutes) if mod_minutes else None
+    mean_vig_mins = 7.0 * sum(vig_minutes) / len(vig_minutes) if vig_minutes else None
+    f_mod_act, f_vig_act = cardio_factors(
+        mean_mod_mins, mean_vig_mins, weeks_count=activity_weeks_count
+    )
 
     # Factor 5: Strength training
     st_rows = conn.execute(
@@ -175,7 +167,7 @@ def compute_healthspan_for_week(
         {"s": window_start, "e": window_end},
     ).all()
 
-    st_duration_hours_by_week: dict[dt.date, float] = {}
+    st_hours = 0.0
     st_weeks: set[dt.date] = set()
     for st in st_rows:
         w = _to_week_start(st.local_date)
@@ -184,13 +176,15 @@ def compute_healthspan_for_week(
             dur_h = max(0.0, (st.end_ts - st.start_ts).total_seconds() / 3600.0)
         else:
             dur_h = 0.75  # 45 min default
-        st_duration_hours_by_week[w] = st_duration_hours_by_week.get(w, 0.0) + dur_h
+        st_hours += dur_h
 
+    # Per week since the first day with any data; the current week counts by its days.
     overall_tracked_weeks = max(activity_weeks_count, len(st_weeks))
+    if st_rows:
+        first_day = min(first_day or st_rows[0].local_date, st_rows[0].local_date)
     mean_st_hours: float | None = None
-    if overall_tracked_weeks > 0:
-        total_st_h = sum(st_duration_hours_by_week.values())
-        mean_st_hours = total_st_h / overall_tracked_weeks
+    if first_day is not None:
+        mean_st_hours = 7.0 * st_hours / ((window_end - first_day).days + 1)
     f_strength = strength_training_factor(mean_st_hours, weeks_count=overall_tracked_weeks)
 
     # Factor 6: Steps
@@ -256,32 +250,7 @@ def compute_healthspan_for_week(
         f_fat,
     ]
 
-    # Pace compares like with like: only previous weeks of the trailing 26 whose factors
-    # with data are the same as this week's. Otherwise a factor gaining or losing data (or
-    # the weeks before the first sync) would show up as a jump in the delta and fake a
-    # fast or slow pace.
-    active_factors = [f for f in factors if f.has_data and f.years is not None]
-    active_keys = {f.key for f in active_factors}
-    weekly_series: list[tuple[dt.date, float]] = []
-    if active_factors:
-        prev_rows = conn.execute(
-            text(
-                "SELECT week_start, delta_years, factors FROM healthspan_weekly "
-                "WHERE week_start >= :s AND week_start < :w AND delta_years IS NOT NULL "
-                "ORDER BY week_start"
-            ),
-            {"s": window_start, "w": week_start},
-        ).all()
-        raw_delta = sum(f.years for f in active_factors if f.years is not None)
-        current_delta = round(max(TOTAL_YEARS_CLAMP[0], min(TOTAL_YEARS_CLAMP[1], raw_delta)), 1)
-        weekly_series = [
-            (r.week_start, float(r.delta_years))
-            for r in prev_rows
-            if _keys_with_data(r.factors) == active_keys
-        ]
-        weekly_series.append((week_start, current_delta))
-
-    result = calculate_healthspan(factors, age=age, weekly_deltas=weekly_series)
+    result = calculate_healthspan(factors, age=age)
 
     # Upsert into healthspan_weekly
     conn.execute(
@@ -289,7 +258,6 @@ def compute_healthspan_for_week(
         {
             "week_start": week_start,
             "delta_years": result.delta_years,
-            "pace": result.pace,
             "factors": json.dumps([f.to_dict() for f in result.factors]),
             "factors_with_data": result.factors_with_data,
             "age": result.age,
@@ -323,16 +291,6 @@ def refresh_healthspan(
 
 
 def healthspan_recent() -> None:
-    """Job run nightly at 05:00: compute previous week and current week."""
+    """Job run nightly at 05:00, after the scores of the past year: the trailing 26 weeks."""
     engine = get_engine(Role.ingest)
-    settings = get_settings()
-    now_date = dt.datetime.now(settings.tz).date()
-    curr_week = _to_week_start(now_date)
-    prev_week = curr_week - dt.timedelta(weeks=1)
-
-    def _run() -> None:
-        with engine.begin() as conn:
-            compute_healthspan_for_week(conn, prev_week, settings)
-            compute_healthspan_for_week(conn, curr_week, settings)
-
-    run_job("worker", "healthspan_recent", _run)
+    run_job("worker", "healthspan_recent", lambda: refresh_healthspan(engine))
